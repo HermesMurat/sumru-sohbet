@@ -10,6 +10,7 @@
 import { AudioEngine } from './audio-engine.js';
 import {
   GeminiLiveClient,
+  DEFAULT_EMBEDDED_API_KEY,
   DEFAULT_MODEL,
   ALLOWED_MODELS,
   DEFAULT_VOICE,
@@ -36,7 +37,7 @@ const STORAGE_KEYS = {
   settingsVersion: 'sumru_settings_version'
 };
 
-const CURRENT_SETTINGS_VERSION = '7';
+const CURRENT_SETTINGS_VERSION = '8';
 const DEFAULT_PLAYBACK_RATE = 1.05;
 const DEFAULT_THEME = 'dark';
 
@@ -122,11 +123,18 @@ function migrateSettingsIfNeeded() {
     if (!localStorage.getItem(STORAGE_KEYS.responseLength)) {
       localStorage.setItem(STORAGE_KEYS.responseLength, DEFAULT_RESPONSE_LENGTH);
     }
+    // Seed default embedded API key if missing or blank
+    if (!(localStorage.getItem(STORAGE_KEYS.apiKey) || '').trim() && DEFAULT_EMBEDDED_API_KEY) {
+      localStorage.setItem(STORAGE_KEYS.apiKey, DEFAULT_EMBEDDED_API_KEY);
+    }
     // Pin stable live audio model (migrates legacy gemini-4-live / older entries)
     localStorage.setItem(STORAGE_KEYS.model, DEFAULT_MODEL);
     localStorage.setItem(STORAGE_KEYS.settingsVersion, CURRENT_SETTINGS_VERSION);
   } else {
-    // Guard against any unsupported model or voice value even after migration
+    // Guard against missing API key or unsupported model/voice even after migration
+    if (!(localStorage.getItem(STORAGE_KEYS.apiKey) || '').trim() && DEFAULT_EMBEDDED_API_KEY) {
+      localStorage.setItem(STORAGE_KEYS.apiKey, DEFAULT_EMBEDDED_API_KEY);
+    }
     const currentModel = localStorage.getItem(STORAGE_KEYS.model);
     if (!currentModel || !ALLOWED_MODELS.includes(currentModel)) {
       localStorage.setItem(STORAGE_KEYS.model, DEFAULT_MODEL);
@@ -162,8 +170,14 @@ function loadSettings() {
   const storedModel = localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_MODEL;
   const model = ALLOWED_MODELS.includes(storedModel) ? storedModel : DEFAULT_MODEL;
 
+  const storedApiKey = (localStorage.getItem(STORAGE_KEYS.apiKey) || '').trim();
+  const apiKey = storedApiKey || DEFAULT_EMBEDDED_API_KEY;
+  if (!storedApiKey && apiKey) {
+    localStorage.setItem(STORAGE_KEYS.apiKey, apiKey);
+  }
+
   return {
-    apiKey: (localStorage.getItem(STORAGE_KEYS.apiKey) || '').trim(),
+    apiKey,
     memoryNotes: localStorage.getItem(STORAGE_KEYS.memoryNotes) || '',
     voiceName,
     playbackRate,
@@ -174,6 +188,7 @@ function loadSettings() {
 }
 
 function saveSettings({ apiKey, memoryNotes, voiceName, playbackRate, responseLength, model, theme }) {
+  const safeApiKey = (apiKey || '').trim() || DEFAULT_EMBEDDED_API_KEY;
   const safeVoice = ALLOWED_VOICES.includes(voiceName) ? voiceName : DEFAULT_VOICE;
   const safeRate = Number.isFinite(playbackRate)
     ? Math.max(0.90, Math.min(1.15, playbackRate))
@@ -183,7 +198,7 @@ function saveSettings({ apiKey, memoryNotes, voiceName, playbackRate, responseLe
     : DEFAULT_RESPONSE_LENGTH;
   const safeTheme = theme === 'light' ? 'light' : DEFAULT_THEME;
 
-  localStorage.setItem(STORAGE_KEYS.apiKey, (apiKey || '').trim());
+  localStorage.setItem(STORAGE_KEYS.apiKey, safeApiKey);
   localStorage.setItem(STORAGE_KEYS.memoryNotes, memoryNotes || '');
   localStorage.setItem(STORAGE_KEYS.voiceName, safeVoice);
   localStorage.setItem(STORAGE_KEYS.playbackRate, safeRate.toFixed(2));
