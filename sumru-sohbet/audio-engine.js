@@ -1,13 +1,17 @@
 /**
  * Web Audio Engine for Sumru Hanım Voice Companion
- * - Captures microphone audio -> 16kHz 16-bit PCM mono -> Base64
- * - Plays 24kHz 16-bit PCM mono queue from Gemini Live API at gentle playbackRate (0.90)
- * - Soft warmth filter + DynamicsCompressor (no sudden loud spikes)
- * - Graceful 110ms fade-out on barge-in interruption
+ * - Hardware AEC / Noise Suppression / AGC at 16kHz mono
+ * - Continuous full-duplex mic streaming (NEVER muted while AI speaks)
+ * - Instant barge-in: stops all AudioBufferSourceNodes & resets nextStartTime
+ *   on server `interrupted` OR local voice RMS > 0.035 sustained for 150ms
+ * - Smooth 24kHz PCM playback at playbackRate = 0.96 with soft warmth & limiter
  */
 
 const INPUT_SAMPLE_RATE = 16000;
 const OUTPUT_SAMPLE_RATE = 24000;
+const CHUNK_DURATION_MS = 50; // 800 samples @ 16kHz = 50ms
+const BARGE_IN_RMS_THRESHOLD = 0.035;
+const BARGE_IN_HOLD_MS = 150;
 
 export function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -20,14 +24,13 @@ export function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-export function base64ToInt16Array(base64) {
+export function base64ToFloat32Array(base64) {
   const binary = atob(base64);
   const len = binary.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  // Explicitly parse little-endian 16-bit signed PCM
   const sampleCount = Math.floor(len / 2);
   const view = new DataView(bytes.buffer);
   const out = new Float32Array(sampleCount);
@@ -38,7 +41,13 @@ export function base64ToInt16Array(base64) {
 }
 
 export class AudioEngine {
-  constructor({ playbackRate = 0.90, onPcmChunk, onPlaybackStateChange, onAudioLevel, onLocalBargeIn } = {}) {
+  constructor({
+    playbackRate = 0.96,
+    onPcmChunk,
+    onPlaybackStateChange,
+    onAudioLevel,
+    onLocalBargeIn
+  } = {}) {
     this.playbackRate = playbackRate;
     this.onPcmChunk = onPcmChunk || (() => {});
     this.onPlaybackStateChange = onPlaybackStateChange || (() => {});
@@ -52,7 +61,7 @@ export class AudioEngine {
     this.scriptNode = null;
     this.silentSink = null;
 
-    // Playback audio chain
+    // Playback conditioning chain
     this.warmthFilter = null;
     this.softCompressor = null;
     this.masterGain = null;
@@ -60,22 +69,22 @@ export class AudioEngine {
     this.currentTurnGain = null;
 
     this.activeSources = new Set();
-    this.nextPlayTime = 0;
+    this.nextStartTime = 0;
     this.isPlaying = false;
     this.isCapturing = false;
-    this.bargeInFrames = 0;
+    this.bargeInDurationMs = 0;
     this.rafId = null;
     this.outputData = null;
 
-    // ScriptProcessor fallback state
+    // ScriptProcessor fallback state (50ms = 800 samples)
     this._fallbackPos = 0;
-    this._fallbackBuf = new Int16Array(1600);
+    this._fallbackBuf = new Int16Array(800);
     this._fallbackIdx = 0;
     this._fallbackEnergy = 0;
   }
 
   setPlaybackRate(rate) {
-    const clamped = Math.max(0.80, Math.min(1.05, Number(rate) || 0.90));
+    const clamped = Math.max(0.84, Math.min(1.08, Number(rate) || 0.96));
     this.playbackRate = clamped;
   }
 
@@ -96,26 +105,26 @@ export class AudioEngine {
   _buildPlaybackChain() {
     const ctx = this.audioCtx;
 
-    // Gentle low-pass filter to soften harsh high frequencies for comfortable listening
+    // Gentle warmth filter to avoid harsh high-frequency sibilance
     this.warmthFilter = ctx.createBiquadFilter();
     this.warmthFilter.type = 'lowpass';
-    this.warmthFilter.frequency.value = 7200;
+    this.warmthFilter.frequency.value = 7600;
     this.warmthFilter.Q.value = 0.6;
 
-    // Soft dynamics compressor to prevent sudden loud peaks
+    // Soft dynamics limiter to prevent sudden loud peaks
     this.softCompressor = ctx.createDynamicsCompressor();
     this.softCompressor.threshold.value = -18;
-    this.softCompressor.knee.value = 20;
+    this.softCompressor.knee.value = 18;
     this.softCompressor.ratio.value = 4;
-    this.softCompressor.attack.value = 0.012;
-    this.softCompressor.release.value = 0.25;
+    this.softCompressor.attack.value = 0.01;
+    this.softCompressor.release.value = 0.22;
 
     this.masterGain = ctx.createGain();
-    this.masterGain.gain.value = 0.92;
+    this.masterGain.gain.value = 0.94;
 
     this.outputAnalyser = ctx.createAnalyser();
     this.outputAnalyser.fftSize = 256;
-    this.outputAnalyser.smoothingTimeConstant = 0.75;
+    this.outputAnalyser.smoothingTimeConstant = 0.72;
     this.outputData = new Uint8Array(this.outputAnalyser.frequencyBinCount);
 
     this.warmthFilter.connect(this.softCompressor);
@@ -137,18 +146,20 @@ export class AudioEngine {
   async startCapture() {
     await this.initContext();
 
+    // Hardware acoustic echo cancellation, noise suppression, AGC at 16kHz mono
     this.mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        channelCount: 1,
         echoCancellation: true,
         noiseSuppression: true,
-        autoGainControl: true
+        autoGainControl: true,
+        sampleRate: INPUT_SAMPLE_RATE,
+        channelCount: 1
       }
     });
 
     this.sourceNode = this.audioCtx.createMediaStreamSource(this.mediaStream);
 
-    // Silent sink keeps capture graph active on Safari without feeding mic back to speakers
+    // Silent sink keeps capture active on Safari without feeding mic into speakers
     this.silentSink = this.audioCtx.createGain();
     this.silentSink.gain.value = 0;
     this.silentSink.connect(this.audioCtx.destination);
@@ -177,7 +188,7 @@ export class AudioEngine {
   }
 
   _setupScriptProcessorFallback() {
-    const bufferSize = 4096;
+    const bufferSize = 2048;
     this.scriptNode = this.audioCtx.createScriptProcessor(bufferSize, 1, 1);
     const ratio = this.audioCtx.sampleRate / INPUT_SAMPLE_RATE;
 
@@ -195,8 +206,8 @@ export class AudioEngine {
         this._fallbackBuf[this._fallbackIdx++] =
           sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
 
-        if (this._fallbackIdx >= 1600) {
-          const rms = Math.sqrt(this._fallbackEnergy / 1600);
+        if (this._fallbackIdx >= 800) {
+          const rms = Math.sqrt(this._fallbackEnergy / 800);
           const copy = this._fallbackBuf.buffer.slice(0);
           this._handleCapturedPcm(copy, rms);
           this._fallbackIdx = 0;
@@ -212,23 +223,23 @@ export class AudioEngine {
   }
 
   _handleCapturedPcm(pcmBuffer, rms) {
-    // Emit live mic level for listening visual animation when AI is not speaking
+    // Full-duplex: NEVER mute or pause mic packets while AI is speaking.
+    // Always stream 16kHz PCM to WebSocket so server VAD reacts immediately.
     if (!this.isPlaying) {
       const normalized = Math.min(1, rms * 6.5);
       this.onAudioLevel(normalized, 'input');
-      this.bargeInFrames = 0;
+      this.bargeInDurationMs = 0;
     } else {
-      // Conservative client-side barge-in assist (prevents speakerphone echo false triggers
-      // while Gemini Live's native server-side VAD handles nuanced interruptions)
-      if (rms > 0.11) {
-        this.bargeInFrames++;
-        if (this.bargeInFrames >= 4) {
-          this.bargeInFrames = 0;
-          this.stopPlaybackGracefully();
+      // Local barge-in detector: RMS > 0.035 sustained for 150ms -> immediate stop
+      if (rms > BARGE_IN_RMS_THRESHOLD) {
+        this.bargeInDurationMs += CHUNK_DURATION_MS;
+        if (this.bargeInDurationMs >= BARGE_IN_HOLD_MS) {
+          this.bargeInDurationMs = 0;
+          this.stopPlaybackImmediately();
           this.onLocalBargeIn();
         }
       } else {
-        this.bargeInFrames = Math.max(0, this.bargeInFrames - 1);
+        this.bargeInDurationMs = 0;
       }
     }
 
@@ -245,25 +256,25 @@ export class AudioEngine {
       this.audioCtx.resume().catch(() => {});
     }
 
-    const floatSamples = base64ToInt16Array(base64);
+    const floatSamples = base64ToFloat32Array(base64);
     if (floatSamples.length === 0) return;
 
     const buffer = this.audioCtx.createBuffer(1, floatSamples.length, OUTPUT_SAMPLE_RATE);
     buffer.copyToChannel(floatSamples, 0);
 
     const now = this.audioCtx.currentTime;
-    const startingNewUtterance = this.nextPlayTime <= now + 0.02 || this.activeSources.size === 0;
+    const startingNewUtterance = this.nextStartTime <= now + 0.015 || this.activeSources.size === 0;
 
     if (startingNewUtterance) {
-      // Small 45ms jitter cushion + gentle 25ms fade-in so voice enters softly without pops
-      this.nextPlayTime = now + 0.045;
+      // Tight 30ms jitter cushion + gentle 18ms de-click fade-in for crisp responsiveness
+      this.nextStartTime = now + 0.03;
       if (!this.currentTurnGain) {
         this._createFreshTurnGain();
       } else {
         const g = this.currentTurnGain.gain;
         g.cancelScheduledValues(now);
         g.setValueAtTime(0.001, now);
-        g.linearRampToValueAtTime(1.0, this.nextPlayTime + 0.025);
+        g.linearRampToValueAtTime(1.0, this.nextStartTime + 0.018);
       }
     }
 
@@ -272,9 +283,9 @@ export class AudioEngine {
     source.playbackRate.value = this.playbackRate;
     source.connect(this.currentTurnGain);
 
-    const startTime = this.nextPlayTime;
+    const startTime = this.nextStartTime;
     const effectiveDuration = buffer.duration / this.playbackRate;
-    this.nextPlayTime = startTime + effectiveDuration;
+    this.nextStartTime = startTime + effectiveDuration;
 
     this.activeSources.add(source);
     if (!this.isPlaying) {
@@ -299,42 +310,38 @@ export class AudioEngine {
   }
 
   /**
-   * Gently fades out currently playing AI speech over 110ms and clears the queue (barge-in).
+   * Immediately stops every queued/playing AudioBufferSourceNode, resets nextStartTime,
+   * and returns immediately to listening state (real-time barge-in).
    */
-  stopPlaybackGracefully() {
+  stopPlaybackImmediately() {
     if (!this.audioCtx) return;
 
-    const now = this.audioCtx.currentTime;
-    const fadingGain = this.currentTurnGain;
+    const oldGain = this.currentTurnGain;
     const sourcesToStop = Array.from(this.activeSources);
 
     this.activeSources.clear();
-    this.nextPlayTime = 0;
+    this.nextStartTime = 0;
+    this.bargeInDurationMs = 0;
 
-    // Immediately prepare a fresh gain node for any future AI turn
-    this._createFreshTurnGain();
-
-    if (fadingGain && sourcesToStop.length > 0) {
+    // Immediately stop and detach all queued AudioBufferSourceNodes
+    for (const src of sourcesToStop) {
+      src.onended = null;
       try {
-        const g = fadingGain.gain;
-        g.cancelScheduledValues(now);
-        g.setValueAtTime(Math.max(0.001, g.value), now);
-        g.linearRampToValueAtTime(0.0001, now + 0.11);
+        src.stop();
       } catch (_) {}
-
-      sourcesToStop.forEach((src) => {
-        src.onended = null;
-        try {
-          src.stop(now + 0.12);
-        } catch (_) {}
-      });
-
-      setTimeout(() => {
-        try {
-          fadingGain.disconnect();
-        } catch (_) {}
-      }, 180);
+      try {
+        src.disconnect();
+      } catch (_) {}
     }
+
+    if (oldGain) {
+      try {
+        oldGain.disconnect();
+      } catch (_) {}
+    }
+
+    // Prepare a clean gain node ready for the next model response
+    this._createFreshTurnGain();
 
     if (this.isPlaying) {
       this.isPlaying = false;
@@ -363,14 +370,14 @@ export class AudioEngine {
 
   stopAll() {
     this.isCapturing = false;
-    this.bargeInFrames = 0;
+    this.bargeInDurationMs = 0;
 
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
 
-    this.stopPlaybackGracefully();
+    this.stopPlaybackImmediately();
 
     if (this.workletNode) {
       try {

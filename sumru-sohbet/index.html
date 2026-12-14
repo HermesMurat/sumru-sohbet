@@ -89,32 +89,33 @@
           <small class="field-help">Sohbetlerde öğrenilen yeni detayları buraya ekleyin; bir sonraki konuşmada doğal biçimde hatırlanır.</small>
         </div>
 
-        <details class="advanced-section">
-          <summary>Ses ve Model İnce Ayarları</summary>
+        <div class="field-group">
+          <label for="voiceSelect">Ses Profili</label>
+          <select id="voiceSelect">
+            <option value="Aoede">Aoede — Sıcak, melodik ve yumuşak kadın sesi</option>
+            <option value="Kore">Kore — Sakin, olgun ve tok kadın sesi</option>
+            <option value="Leda">Leda — Genç, enerjik ve aydınlık kadın sesi</option>
+            <option value="Charon">Charon — Sıcak ve güven veren erkek sesi (alternatif)</option>
+          </select>
+          <small class="field-help">Aktif sohbet sırasında değiştirip kaydettiğinizde yeni ses anında devreye girer.</small>
+        </div>
 
-          <div class="field-group">
-            <label for="voiceSelect">Ses Profili</label>
-            <select id="voiceSelect">
-              <option value="Sulafat">Sulafat — Çok Sıcak ve Yumuşak (Önerilen)</option>
-              <option value="Aoede">Aoede — Sakin, Zarif ve Huzurlu</option>
-              <option value="Leda">Leda — Nazik ve Yumuşak</option>
-              <option value="Kore">Kore — Dengeli ve Şefkatli</option>
-            </select>
-          </div>
+        <details class="advanced-section">
+          <summary>Hız ve Model İnce Ayarları</summary>
 
           <div class="field-group">
             <label for="rateInput">
-              Konuşma Hızı: <strong id="rateValueLabel">0.90x</strong>
+              Konuşma Hızı: <strong id="rateValueLabel">0.96x</strong>
             </label>
             <input
               id="rateInput"
               type="range"
-              min="0.84"
-              max="1.00"
+              min="0.85"
+              max="1.05"
               step="0.01"
-              value="0.90"
+              value="0.96"
             >
-            <small class="field-help">0.90x tonu bozmadan sakin ve tane tane konuşma sağlar.</small>
+            <small class="field-help">0.96x doğal, sakin ve akıcı konuşma hızı sağlar.</small>
           </div>
 
           <div class="field-group">

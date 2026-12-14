@@ -1,13 +1,18 @@
 /**
  * Main Controller — Sumru Hanım Tek Tuşlu Sesli Sohbet PWA
  * - Zero visible chat logs or text stream on the main screen
- * - Pure single-button conversation lifecycle
- * - Screen Wake Lock during active calls
- * - Family settings persisted in localStorage
+ * - Real-time full-duplex barge-in & silent 300ms auto-reconnect
+ * - Instant live voice switching when family saves a new voiceName
+ * - Screen Wake Lock during active calls & localStorage settings
  */
 
 import { AudioEngine } from './audio-engine.js';
-import { GeminiLiveClient, DEFAULT_MODEL } from './gemini-live.js';
+import {
+  GeminiLiveClient,
+  DEFAULT_MODEL,
+  DEFAULT_VOICE,
+  ALLOWED_VOICES
+} from './gemini-live.js';
 import { buildSystemInstruction } from './system-prompt.js';
 
 const STORAGE_KEYS = {
@@ -15,8 +20,12 @@ const STORAGE_KEYS = {
   memoryNotes: 'sumru_memory_notes',
   voiceName: 'sumru_voice_name',
   playbackRate: 'sumru_playback_rate',
-  model: 'sumru_live_model'
+  model: 'sumru_live_model',
+  settingsVersion: 'sumru_settings_version'
 };
+
+const CURRENT_SETTINGS_VERSION = '2';
+const DEFAULT_PLAYBACK_RATE = 0.96;
 
 const STATE_LABELS = {
   idle: 'Sohbete<br>Başla',
@@ -59,28 +68,57 @@ let wakeLock = null;
 let noticeTimer = null;
 
 // ============================================================================
-// Settings Persistence (localStorage)
+// Settings Persistence & Migration (localStorage)
 // ============================================================================
 
+function migrateSettingsIfNeeded() {
+  const version = localStorage.getItem(STORAGE_KEYS.settingsVersion);
+  if (version !== CURRENT_SETTINGS_VERSION) {
+    // Upgrade legacy v1 default (0.90) to smoother 0.96 if still at old default
+    if (localStorage.getItem(STORAGE_KEYS.playbackRate) === '0.9' ||
+        localStorage.getItem(STORAGE_KEYS.playbackRate) === '0.90') {
+      localStorage.setItem(STORAGE_KEYS.playbackRate, String(DEFAULT_PLAYBACK_RATE));
+    }
+    const savedVoice = localStorage.getItem(STORAGE_KEYS.voiceName);
+    if (savedVoice && !ALLOWED_VOICES.includes(savedVoice)) {
+      localStorage.setItem(STORAGE_KEYS.voiceName, DEFAULT_VOICE);
+    }
+    localStorage.setItem(STORAGE_KEYS.settingsVersion, CURRENT_SETTINGS_VERSION);
+  }
+}
+
+migrateSettingsIfNeeded();
+
 function loadSettings() {
-  const rateRaw = parseFloat(localStorage.getItem(STORAGE_KEYS.playbackRate) || '0.90');
-  const playbackRate = Number.isFinite(rateRaw) ? Math.max(0.84, Math.min(1.0, rateRaw)) : 0.90;
+  const rateRaw = parseFloat(
+    localStorage.getItem(STORAGE_KEYS.playbackRate) || String(DEFAULT_PLAYBACK_RATE)
+  );
+  const playbackRate = Number.isFinite(rateRaw)
+    ? Math.max(0.85, Math.min(1.05, rateRaw))
+    : DEFAULT_PLAYBACK_RATE;
+
+  const storedVoice = localStorage.getItem(STORAGE_KEYS.voiceName) || DEFAULT_VOICE;
+  const voiceName = ALLOWED_VOICES.includes(storedVoice) ? storedVoice : DEFAULT_VOICE;
 
   return {
     apiKey: (localStorage.getItem(STORAGE_KEYS.apiKey) || '').trim(),
     memoryNotes: localStorage.getItem(STORAGE_KEYS.memoryNotes) || '',
-    voiceName: localStorage.getItem(STORAGE_KEYS.voiceName) || 'Sulafat',
+    voiceName,
     playbackRate,
     model: localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_MODEL
   };
 }
 
 function saveSettings({ apiKey, memoryNotes, voiceName, playbackRate, model }) {
+  const safeVoice = ALLOWED_VOICES.includes(voiceName) ? voiceName : DEFAULT_VOICE;
+  const safeRate = Number.isFinite(playbackRate) ? playbackRate : DEFAULT_PLAYBACK_RATE;
+
   localStorage.setItem(STORAGE_KEYS.apiKey, (apiKey || '').trim());
   localStorage.setItem(STORAGE_KEYS.memoryNotes, memoryNotes || '');
-  localStorage.setItem(STORAGE_KEYS.voiceName, voiceName || 'Sulafat');
-  localStorage.setItem(STORAGE_KEYS.playbackRate, String(playbackRate || 0.90));
+  localStorage.setItem(STORAGE_KEYS.voiceName, safeVoice);
+  localStorage.setItem(STORAGE_KEYS.playbackRate, safeRate.toFixed(2));
   localStorage.setItem(STORAGE_KEYS.model, model || DEFAULT_MODEL);
+  localStorage.setItem(STORAGE_KEYS.settingsVersion, CURRENT_SETTINGS_VERSION);
 }
 
 function populateSettingsForm() {
@@ -152,9 +190,7 @@ async function acquireWakeLock() {
         wakeLock = null;
       });
     }
-  } catch (_) {
-    // Non-critical if unsupported
-  }
+  } catch (_) {}
 }
 
 async function releaseWakeLock() {
@@ -208,8 +244,8 @@ async function startConversation() {
       }
     },
     onLocalBargeIn: () => {
-      // Smoothly switched back to listening when Sumru Hanım speaks over AI
-      if (uiState === 'speaking') {
+      // Local RMS > 0.035 for 150ms already stopped audio queue -> switch UI to Dinliyorum immediately
+      if (uiState !== 'idle') {
         setUiState('listening');
       }
     }
@@ -227,16 +263,19 @@ async function startConversation() {
 
   await acquireWakeLock();
 
-  const systemInstruction = buildSystemInstruction(settings.memoryNotes);
-
   liveClient = new GeminiLiveClient({
     apiKey: settings.apiKey,
     model: settings.model,
     voiceName: settings.voiceName,
-    systemInstruction,
-    onReady: (activeModel) => {
-      console.info('Gemini Live connected using:', activeModel);
-      setUiState('listening');
+    buildInstruction: (continuityContext) => {
+      const latest = loadSettings();
+      return buildSystemInstruction(latest.memoryNotes, continuityContext);
+    },
+    onReady: ({ model, voiceName, mode }) => {
+      console.info(`Gemini Live ready (mode=${mode}, model=${model}, voice=${voiceName})`);
+      if (uiState !== 'speaking') {
+        setUiState('listening');
+      }
     },
     onAudioChunk: (base64Pcm24k) => {
       if (audioEngine) {
@@ -244,16 +283,25 @@ async function startConversation() {
       }
     },
     onInterrupted: () => {
-      // Server-side barge-in: Sumru Hanım started speaking -> fade out AI gracefully
+      // Server-side barge-in -> stop all AudioBufferSourceNodes & switch immediately to Dinliyorum
       if (audioEngine) {
-        audioEngine.stopPlaybackGracefully();
+        audioEngine.stopPlaybackImmediately();
       }
       if (uiState !== 'idle') {
         setUiState('listening');
       }
     },
     onTurnComplete: () => {
-      // Audio queue will naturally finish and trigger onPlaybackStateChange(false) -> 'listening'
+      // Audio queue finishes naturally and fires onPlaybackStateChange(false) -> 'listening'
+    },
+    onReconnecting: () => {
+      // Keep UI calmly in listening state so 300ms silent reconnect is invisible to Sumru Hanım
+      if (audioEngine) {
+        audioEngine.stopPlaybackImmediately();
+      }
+      if (uiState !== 'idle') {
+        setUiState('listening');
+      }
     },
     onError: (err) => {
       console.error('Gemini Live error:', err);
@@ -268,7 +316,7 @@ async function startConversation() {
     }
   });
 
-  liveClient.connect();
+  liveClient.connect('initial');
 }
 
 function stopConversation() {
@@ -331,11 +379,13 @@ rateInput.addEventListener('input', () => {
 
 settingsForm.addEventListener('submit', (event) => {
   event.preventDefault();
+  const prevSettings = loadSettings();
+
   const nextSettings = {
     apiKey: apiKeyInput.value.trim(),
     memoryNotes: memoryNotesInput.value,
     voiceName: voiceSelect.value,
-    playbackRate: parseFloat(rateInput.value) || 0.90,
+    playbackRate: parseFloat(rateInput.value) || DEFAULT_PLAYBACK_RATE,
     model: modelSelect.value
   };
   saveSettings(nextSettings);
@@ -346,6 +396,32 @@ settingsForm.addEventListener('submit', (event) => {
 
   closeSettingsModal();
   hideGentleNotice();
+
+  // If a live WebSocket session is active, immediately reconnect with the updated voice/settings
+  // so the voice difference is heard right away.
+  if (liveClient && uiState !== 'idle') {
+    const voiceChanged = prevSettings.voiceName !== nextSettings.voiceName;
+    const needsReconnect =
+      voiceChanged ||
+      prevSettings.model !== nextSettings.model ||
+      prevSettings.apiKey !== nextSettings.apiKey ||
+      prevSettings.memoryNotes !== nextSettings.memoryNotes;
+
+    if (needsReconnect) {
+      if (audioEngine) {
+        audioEngine.stopPlaybackImmediately();
+      }
+      setUiState('listening');
+      liveClient.reconnectWithSettings({
+        apiKey: nextSettings.apiKey,
+        model: nextSettings.model,
+        voiceName: nextSettings.voiceName,
+        buildInstruction: (continuityContext) =>
+          buildSystemInstruction(nextSettings.memoryNotes, continuityContext),
+        voiceChanged
+      });
+    }
+  }
 });
 
 // ============================================================================
