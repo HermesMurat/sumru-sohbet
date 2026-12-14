@@ -1,17 +1,15 @@
 /**
  * Web Audio Engine for Sumru Hanım Voice Companion
  * - Hardware AEC / Noise Suppression / AGC at 16kHz mono
- * - Continuous full-duplex mic streaming (NEVER muted while AI speaks)
- * - Instant barge-in: stops all AudioBufferSourceNodes & resets nextStartTime
- *   on server `interrupted` OR local voice RMS > 0.035 sustained for 150ms
- * - Smooth 24kHz PCM playback at playbackRate = 0.96 with soft warmth & limiter
+ * - Continuous full-duplex mic streaming (NEVER muted, NEVER filtered)
+ * - Prevents iOS AudioContext sleep by resuming on every mic/playback packet
+ * - Server-VAD-only barge-in: playback stops ONLY on serverContent.interrupted
+ * - Instant zero-wait playback on first audio packet of each turn (isInterrupted reset)
+ * - Default playbackRate = 1.05x (live adjustable from Settings)
  */
 
 const INPUT_SAMPLE_RATE = 16000;
 const OUTPUT_SAMPLE_RATE = 24000;
-const CHUNK_DURATION_MS = 50; // 800 samples @ 16kHz = 50ms
-const BARGE_IN_RMS_THRESHOLD = 0.035;
-const BARGE_IN_HOLD_MS = 150;
 
 export function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -42,17 +40,15 @@ export function base64ToFloat32Array(base64) {
 
 export class AudioEngine {
   constructor({
-    playbackRate = 0.96,
+    playbackRate = 1.05,
     onPcmChunk,
     onPlaybackStateChange,
-    onAudioLevel,
-    onLocalBargeIn
+    onAudioLevel
   } = {}) {
     this.playbackRate = playbackRate;
     this.onPcmChunk = onPcmChunk || (() => {});
     this.onPlaybackStateChange = onPlaybackStateChange || (() => {});
     this.onAudioLevel = onAudioLevel || (() => {});
-    this.onLocalBargeIn = onLocalBargeIn || (() => {});
 
     this.audioCtx = null;
     this.mediaStream = null;
@@ -71,8 +67,8 @@ export class AudioEngine {
     this.activeSources = new Set();
     this.nextStartTime = 0;
     this.isPlaying = false;
+    this.isInterrupted = false;
     this.isCapturing = false;
-    this.bargeInDurationMs = 0;
     this.rafId = null;
     this.outputData = null;
 
@@ -84,8 +80,18 @@ export class AudioEngine {
   }
 
   setPlaybackRate(rate) {
-    const clamped = Math.max(0.84, Math.min(1.08, Number(rate) || 0.96));
+    const clamped = Math.max(0.85, Math.min(1.25, Number(rate) || 1.05));
     this.playbackRate = clamped;
+
+    // Immediately reflect speed change on any currently playing audio sources
+    if (this.audioCtx && this.activeSources.size > 0) {
+      const now = this.audioCtx.currentTime;
+      for (const src of this.activeSources) {
+        try {
+          src.playbackRate.setValueAtTime(clamped, now);
+        } catch (_) {}
+      }
+    }
   }
 
   /**
@@ -105,10 +111,10 @@ export class AudioEngine {
   _buildPlaybackChain() {
     const ctx = this.audioCtx;
 
-    // Gentle warmth filter to avoid harsh high-frequency sibilance
+    // Gentle warmth filter to avoid harsh sibilance
     this.warmthFilter = ctx.createBiquadFilter();
     this.warmthFilter.type = 'lowpass';
-    this.warmthFilter.frequency.value = 7600;
+    this.warmthFilter.frequency.value = 7800;
     this.warmthFilter.Q.value = 0.6;
 
     // Soft dynamics limiter to prevent sudden loud peaks
@@ -159,7 +165,7 @@ export class AudioEngine {
 
     this.sourceNode = this.audioCtx.createMediaStreamSource(this.mediaStream);
 
-    // Silent sink keeps capture active on Safari without feeding mic into speakers
+    // Silent sink keeps capture active on iOS Safari without feeding mic into speakers
     this.silentSink = this.audioCtx.createGain();
     this.silentSink.gain.value = 0;
     this.silentSink.connect(this.audioCtx.destination);
@@ -223,38 +229,35 @@ export class AudioEngine {
   }
 
   _handleCapturedPcm(pcmBuffer, rms) {
-    // Full-duplex: NEVER mute or pause mic packets while AI is speaking.
-    // Always stream 16kHz PCM to WebSocket so server VAD reacts immediately.
+    // Prevent iOS Safari AudioContext sleep on every captured packet
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {});
+    }
+
+    // Visual meter for listening mode only — NO client-side RMS barge-in!
+    // Server VAD (serverContent.interrupted) is the single source of truth for barge-in.
     if (!this.isPlaying) {
       const normalized = Math.min(1, rms * 6.5);
       this.onAudioLevel(normalized, 'input');
-      this.bargeInDurationMs = 0;
-    } else {
-      // Local barge-in detector: RMS > 0.035 sustained for 150ms -> immediate stop
-      if (rms > BARGE_IN_RMS_THRESHOLD) {
-        this.bargeInDurationMs += CHUNK_DURATION_MS;
-        if (this.bargeInDurationMs >= BARGE_IN_HOLD_MS) {
-          this.bargeInDurationMs = 0;
-          this.stopPlaybackImmediately();
-          this.onLocalBargeIn();
-        }
-      } else {
-        this.bargeInDurationMs = 0;
-      }
     }
 
+    // Unconditionally stream every 16kHz PCM packet to WebSocket
     const base64 = arrayBufferToBase64(pcmBuffer);
     this.onPcmChunk(base64);
   }
 
   /**
-   * Queue a 24kHz 16-bit PCM mono Base64 chunk for smooth, continuous playback.
+   * Immediately plays the first 24kHz PCM chunk of a turn without buffering delay,
+   * resetting any prior interrupted flag right away.
    */
   enqueuePcmBase64(base64) {
     if (!this.audioCtx || this.audioCtx.state === 'closed') return;
     if (this.audioCtx.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});
     }
+
+    // Clear prior barge-in flag immediately upon receiving new turn audio
+    this.isInterrupted = false;
 
     const floatSamples = base64ToFloat32Array(base64);
     if (floatSamples.length === 0) return;
@@ -263,18 +266,17 @@ export class AudioEngine {
     buffer.copyToChannel(floatSamples, 0);
 
     const now = this.audioCtx.currentTime;
-    const startingNewUtterance = this.nextStartTime <= now + 0.015 || this.activeSources.size === 0;
+    const startingImmediately = this.nextStartTime < now || this.activeSources.size === 0;
 
-    if (startingNewUtterance) {
-      // Tight 30ms jitter cushion + gentle 18ms de-click fade-in for crisp responsiveness
-      this.nextStartTime = now + 0.03;
+    if (startingImmediately) {
+      // Start immediately at `now` with zero artificial buffering delay
+      this.nextStartTime = now;
       if (!this.currentTurnGain) {
         this._createFreshTurnGain();
       } else {
         const g = this.currentTurnGain.gain;
         g.cancelScheduledValues(now);
-        g.setValueAtTime(0.001, now);
-        g.linearRampToValueAtTime(1.0, this.nextStartTime + 0.018);
+        g.setValueAtTime(1.0, now);
       }
     }
 
@@ -310,20 +312,19 @@ export class AudioEngine {
   }
 
   /**
-   * Immediately stops every queued/playing AudioBufferSourceNode, resets nextStartTime,
-   * and returns immediately to listening state (real-time barge-in).
+   * Stops every queued/playing AudioBufferSourceNode immediately and resets nextStartTime.
+   * Called ONLY on serverContent.interrupted or explicit session teardown/reconnect.
    */
   stopPlaybackImmediately() {
     if (!this.audioCtx) return;
 
+    this.isInterrupted = true;
     const oldGain = this.currentTurnGain;
     const sourcesToStop = Array.from(this.activeSources);
 
     this.activeSources.clear();
     this.nextStartTime = 0;
-    this.bargeInDurationMs = 0;
 
-    // Immediately stop and detach all queued AudioBufferSourceNodes
     for (const src of sourcesToStop) {
       src.onended = null;
       try {
@@ -340,7 +341,7 @@ export class AudioEngine {
       } catch (_) {}
     }
 
-    // Prepare a clean gain node ready for the next model response
+    // Prepare a fresh gain node so the next turn starts cleanly with zero delay
     this._createFreshTurnGain();
 
     if (this.isPlaying) {
@@ -370,7 +371,7 @@ export class AudioEngine {
 
   stopAll() {
     this.isCapturing = false;
-    this.bargeInDurationMs = 0;
+    this.isInterrupted = false;
 
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);

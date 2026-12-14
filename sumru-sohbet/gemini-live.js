@@ -1,10 +1,10 @@
 /**
  * Gemini Multimodal Live API WebSocket Client (BidiGenerateContent)
  * - Direct WebSocket streaming: 16kHz PCM mono in, 24kHz PCM mono out
- * - Fast VAD tuning: START_SENSITIVITY_HIGH, END_SENSITIVITY_MEDIUM, silenceDurationMs=450
- * - Real-time barge-in: activityHandling = START_OF_ACTIVITY_INTERRUPTS
- * - Dynamic voiceName bound to setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig
- * - Silent 300ms auto-reconnect on unexpected drop with session continuity context in setup
+ * - Ultra-low latency: thinkingConfig { thinkingBudget: 0 } (safe fallback) + silenceDurationMs: 300
+ * - Server-VAD barge-in: activityHandling = START_OF_ACTIVITY_INTERRUPTS
+ * - Automatic memory tool calling: save_memory -> toolResponse { status: "saved" }
+ * - Dynamic voiceName (Aoede / Kore / Leda / Charon) + silent 300ms auto-reconnect
  */
 
 const LIVE_WS_ENDPOINT =
@@ -21,6 +21,28 @@ export const FALLBACK_MODELS = [
   'models/gemini-2.0-flash-exp'
 ];
 
+export const MEMORY_TOOLS = [
+  {
+    functionDeclarations: [
+      {
+        name: 'save_memory',
+        description:
+          'Sumru Hanım sohbette ailesi, sağlığı, günlük yaşamı veya eski anılarıyla ilgili yeni bir bilgi paylaştığında bu bilgiyi kalıcı hafızaya kaydeder.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            memory_note: {
+              type: 'STRING',
+              description: 'Kaydedilecek kısa ve net bilgi notu'
+            }
+          },
+          required: ['memory_note']
+        }
+      }
+    ]
+  }
+];
+
 const AUTO_RECONNECT_DELAY_MS = 300;
 const MAX_CONSECUTIVE_RECONNECT_FAILURES = 6;
 
@@ -34,6 +56,7 @@ export class GeminiLiveClient {
     onAudioChunk,
     onInterrupted,
     onTurnComplete,
+    onSaveMemory,
     onReconnecting,
     onError,
     onClose
@@ -48,6 +71,7 @@ export class GeminiLiveClient {
     this.onAudioChunk = onAudioChunk || (() => {});
     this.onInterrupted = onInterrupted || (() => {});
     this.onTurnComplete = onTurnComplete || (() => {});
+    this.onSaveMemory = onSaveMemory || (() => {});
     this.onReconnecting = onReconnecting || (() => {});
     this.onError = onError || (() => {});
     this.onClose = onClose || (() => {});
@@ -59,6 +83,8 @@ export class GeminiLiveClient {
     this.activeModel = this.preferredModel;
 
     this._attemptQueue = [];
+    this._currentAttempt = null;
+    this._workingAttempt = null;
     this._reconnectTimer = null;
     this._consecutiveReconnectFailures = 0;
 
@@ -80,6 +106,7 @@ export class GeminiLiveClient {
       this._turnCount = 0;
       this._recentSnippets = [];
       this.hadSuccessfulSetup = false;
+      this._workingAttempt = null;
       this._consecutiveReconnectFailures = 0;
     }
 
@@ -89,9 +116,29 @@ export class GeminiLiveClient {
     ];
 
     this._attemptQueue = [];
+
+    // On silent reconnect, prioritize the exact attempt config that already succeeded
+    if (mode === 'reconnect' && this._workingAttempt && this._workingAttempt.model === this.preferredModel) {
+      this._attemptQueue.push({ ...this._workingAttempt });
+    }
+
     uniqueModels.forEach((modelName) => {
-      this._attemptQueue.push({ model: modelName, includeRealtimeConfig: true });
-      this._attemptQueue.push({ model: modelName, includeRealtimeConfig: false });
+      const variants = [
+        { model: modelName, includeThinking: true, includeRealtime: true, includeTools: true },
+        { model: modelName, includeThinking: false, includeRealtime: true, includeTools: true },
+        { model: modelName, includeThinking: false, includeRealtime: false, includeTools: true },
+        { model: modelName, includeThinking: false, includeRealtime: false, includeTools: false }
+      ];
+      for (const v of variants) {
+        const dup = this._attemptQueue.some(
+          (a) =>
+            a.model === v.model &&
+            a.includeThinking === v.includeThinking &&
+            a.includeRealtime === v.includeRealtime &&
+            a.includeTools === v.includeTools
+        );
+        if (!dup) this._attemptQueue.push(v);
+      }
     });
 
     this._tryNextAttempt();
@@ -105,7 +152,12 @@ export class GeminiLiveClient {
     this._clearReconnectTimer();
 
     if (apiKey !== undefined) this.apiKey = (apiKey || '').trim();
-    if (model !== undefined) this.preferredModel = model || DEFAULT_MODEL;
+    if (model !== undefined) {
+      if (model !== this.preferredModel) {
+        this._workingAttempt = null;
+      }
+      this.preferredModel = model || DEFAULT_MODEL;
+    }
     if (voiceName !== undefined) {
       this.voiceName = ALLOWED_VOICES.includes(voiceName) ? voiceName : DEFAULT_VOICE;
     }
@@ -113,7 +165,6 @@ export class GeminiLiveClient {
       this.buildInstruction = buildInstruction;
     }
 
-    // Close existing socket without triggering unexpected-drop handler
     if (this.ws) {
       const oldWs = this.ws;
       this.ws = null;
@@ -136,7 +187,10 @@ export class GeminiLiveClient {
 
     const attempt = this._attemptQueue.shift();
     if (!attempt) {
-      if (this.hadSuccessfulSetup && this._consecutiveReconnectFailures < MAX_CONSECUTIVE_RECONNECT_FAILURES) {
+      if (
+        this.hadSuccessfulSetup &&
+        this._consecutiveReconnectFailures < MAX_CONSECUTIVE_RECONNECT_FAILURES
+      ) {
         this._scheduleSilentReconnect();
         return;
       }
@@ -148,6 +202,7 @@ export class GeminiLiveClient {
       return;
     }
 
+    this._currentAttempt = attempt;
     this.activeModel = attempt.model;
     this.isSetupComplete = false;
 
@@ -163,7 +218,7 @@ export class GeminiLiveClient {
         return;
       }
 
-      const setupPayload = this._buildSetupPayload(attempt.model, attempt.includeRealtimeConfig);
+      const setupPayload = this._buildSetupPayload(attempt);
       ws.send(JSON.stringify(setupPayload));
     };
 
@@ -205,17 +260,20 @@ export class GeminiLiveClient {
         reasonLower.includes('unauthenticated') ||
         reasonLower.includes('quota');
 
-      // Case 1: Unexpected disconnect AFTER session was already live -> silent 300ms auto-reconnect
-      if (this.isSetupComplete || (this.hadSuccessfulSetup && !isAuthError && this._attemptQueue.length === 0)) {
+      // Unexpected drop after live session was active -> silent 300ms auto-reconnect
+      if (
+        this.isSetupComplete ||
+        (this.hadSuccessfulSetup && !isAuthError && this._attemptQueue.length === 0)
+      ) {
         this.isSetupComplete = false;
         this._scheduleSilentReconnect();
         return;
       }
 
-      // Case 2: Setup handshake failed -> try fallback model/config if not an auth error
+      // Setup handshake rejected -> try next safer variant (e.g. without thinkingConfig) or fallback model
       if (!isAuthError && this._attemptQueue.length > 0) {
         console.info(
-          `Gemini Live setup retry (code=${event.code}, model=${attempt.model}, vad=${attempt.includeRealtimeConfig}):`,
+          `Gemini Live setup retry (code=${event.code}, model=${attempt.model}, thinking=${attempt.includeThinking}, vad=${attempt.includeRealtime}, tools=${attempt.includeTools}):`,
           event.reason
         );
         if (reasonLower.includes('not found') || reasonLower.includes('not supported')) {
@@ -283,37 +341,56 @@ export class GeminiLiveClient {
     return lines.join('\n');
   }
 
-  _buildSetupPayload(modelName, includeRealtimeConfig) {
+  _buildSetupPayload(attempt) {
+    const {
+      model: modelName,
+      includeThinking = true,
+      includeRealtime = true,
+      includeTools = true
+    } = attempt;
+
     const normalizedModel = modelName.startsWith('models/') ? modelName : `models/${modelName}`;
     const continuityNote = this._buildContinuityNote();
     const systemInstructionText = this.buildInstruction(continuityNote);
 
-    const setup = {
-      model: normalizedModel,
-      generationConfig: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: this.voiceName
-            }
+    const generationConfig = {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: this.voiceName
           }
         }
-      },
+      }
+    };
+
+    if (includeThinking) {
+      generationConfig.thinkingConfig = {
+        thinkingBudget: 0
+      };
+    }
+
+    const setup = {
+      model: normalizedModel,
+      generationConfig,
       systemInstruction: {
         parts: [{ text: systemInstructionText }]
       }
     };
 
-    if (includeRealtimeConfig) {
-      // Fast, responsive turn-taking & instant server-side barge-in
+    if (includeTools) {
+      setup.tools = MEMORY_TOOLS;
+    }
+
+    if (includeRealtime) {
+      // Fast turn-taking (300ms silence) + authoritative server-side barge-in
       setup.realtimeInputConfig = {
         automaticActivityDetection: {
           disabled: false,
           startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
           endOfSpeechSensitivity: 'END_SENSITIVITY_MEDIUM',
           prefixPaddingMs: 120,
-          silenceDurationMs: 450
+          silenceDurationMs: 300
         },
         activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
       };
@@ -327,6 +404,9 @@ export class GeminiLiveClient {
       this.isSetupComplete = true;
       this.hadSuccessfulSetup = true;
       this._consecutiveReconnectFailures = 0;
+      if (this._currentAttempt) {
+        this._workingAttempt = { ...this._currentAttempt };
+      }
 
       const mode = this._pendingConnectMode;
       this.onReady({ model: this.activeModel, voiceName: this.voiceName, mode });
@@ -336,19 +416,23 @@ export class GeminiLiveClient {
       } else if (mode === 'voice_switch') {
         this._sendVoiceSwitchCue();
       }
-      // On silent 'reconnect', do NOT re-greet; seamlessly keep listening from where we left off.
+      return;
+    }
+
+    // Automatic memory tool call from model (save_memory)
+    if (message.toolCall && Array.isArray(message.toolCall.functionCalls)) {
+      this._handleToolCalls(message.toolCall.functionCalls);
       return;
     }
 
     const serverContent = message.serverContent;
     if (!serverContent) return;
 
-    // Server detected user speech (barge-in) -> immediately stop audio queue
+    // Server VAD detected Sumru Hanım speaking (authoritative barge-in)
     if (serverContent.interrupted) {
       this.onInterrupted();
     }
 
-    // Capture any lightweight text/transcription snippets if provided for reconnect continuity
     const inputText = serverContent.inputTranscription?.text?.trim();
     if (inputText) this._rememberSnippet(`Sumru: ${inputText}`);
     const outputText = serverContent.outputTranscription?.text?.trim();
@@ -374,6 +458,45 @@ export class GeminiLiveClient {
     if (serverContent.turnComplete) {
       this._turnCount += 1;
       this.onTurnComplete();
+    }
+  }
+
+  _handleToolCalls(functionCalls) {
+    const functionResponses = [];
+
+    for (const call of functionCalls) {
+      if (call.name === 'save_memory') {
+        const note = (call.args?.memory_note || '').trim();
+        if (note) {
+          this._rememberSnippet(`Hafıza: ${note}`);
+          try {
+            this.onSaveMemory(note);
+          } catch (err) {
+            console.warn('onSaveMemory callback error:', err);
+          }
+        }
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: { status: 'saved' }
+        });
+      } else {
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: { status: 'ignored' }
+        });
+      }
+    }
+
+    if (functionResponses.length > 0 && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          toolResponse: {
+            functionResponses
+          }
+        })
+      );
     }
   }
 
@@ -426,7 +549,7 @@ export class GeminiLiveClient {
   }
 
   /**
-   * Streams 16kHz 16-bit PCM mono audio Base64 chunks continuously (full-duplex).
+   * Streams 16kHz 16-bit PCM mono audio Base64 chunks unconditionally (full-duplex).
    */
   sendAudioPcmBase64(base64Pcm) {
     if (!this.isSetupComplete || !this.ws || this.ws.readyState !== WebSocket.OPEN) {

@@ -1,9 +1,10 @@
 /**
  * Main Controller — Sumru Hanım Tek Tuşlu Sesli Sohbet PWA
- * - Zero visible chat logs or text stream on the main screen
- * - Real-time full-duplex barge-in & silent 300ms auto-reconnect
+ * - Default Warm Dark Mode (#1A1614) with Dark/Light toggle persisted in localStorage
+ * - Speaking speed presets & slider (default 1.05x Akıcı) applied live to AudioEngine
+ * - Automatic memory saving via Gemini Live `save_memory` function calling
+ * - Server-VAD-only barge-in & silent 300ms auto-reconnect
  * - Instant live voice switching when family saves a new voiceName
- * - Screen Wake Lock during active calls & localStorage settings
  */
 
 import { AudioEngine } from './audio-engine.js';
@@ -21,11 +22,13 @@ const STORAGE_KEYS = {
   voiceName: 'sumru_voice_name',
   playbackRate: 'sumru_playback_rate',
   model: 'sumru_live_model',
+  theme: 'sumru_theme',
   settingsVersion: 'sumru_settings_version'
 };
 
-const CURRENT_SETTINGS_VERSION = '2';
-const DEFAULT_PLAYBACK_RATE = 0.96;
+const CURRENT_SETTINGS_VERSION = '4';
+const DEFAULT_PLAYBACK_RATE = 1.05;
+const DEFAULT_THEME = 'dark';
 
 const STATE_LABELS = {
   idle: 'Sohbete<br>Başla',
@@ -42,6 +45,7 @@ const STATE_ARIA = {
 };
 
 // DOM Elements
+const themeColorMeta = document.getElementById('themeColorMeta');
 const orbWrapper = document.getElementById('orbWrapper');
 const talkBtn = document.getElementById('talkBtn');
 const orbLabel = document.getElementById('orbLabel');
@@ -54,10 +58,12 @@ const settingsForm = document.getElementById('settingsForm');
 const settingsHint = document.getElementById('settingsHint');
 const apiKeyInput = document.getElementById('apiKeyInput');
 const toggleKeyBtn = document.getElementById('toggleKeyBtn');
+const themeSelect = document.getElementById('themeSelect');
 const memoryNotesInput = document.getElementById('memoryNotesInput');
 const voiceSelect = document.getElementById('voiceSelect');
 const rateInput = document.getElementById('rateInput');
 const rateValueLabel = document.getElementById('rateValueLabel');
+const speedPills = Array.from(document.querySelectorAll('.speed-pill'));
 const modelSelect = document.getElementById('modelSelect');
 
 // Runtime State
@@ -68,20 +74,34 @@ let wakeLock = null;
 let noticeTimer = null;
 
 // ============================================================================
-// Settings Persistence & Migration (localStorage)
+// Theme Management (Warm Dark Mode Default, Zero Blue)
+// ============================================================================
+
+function applyTheme(theme) {
+  const safeTheme = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', safeTheme);
+  if (themeColorMeta) {
+    themeColorMeta.setAttribute('content', safeTheme === 'light' ? '#FAF6F0' : '#1A1614');
+  }
+}
+
+// ============================================================================
+// Settings Persistence, Migration & Speed Helpers (localStorage)
 // ============================================================================
 
 function migrateSettingsIfNeeded() {
   const version = localStorage.getItem(STORAGE_KEYS.settingsVersion);
   if (version !== CURRENT_SETTINGS_VERSION) {
-    // Upgrade legacy v1 default (0.90) to smoother 0.96 if still at old default
-    if (localStorage.getItem(STORAGE_KEYS.playbackRate) === '0.9' ||
-        localStorage.getItem(STORAGE_KEYS.playbackRate) === '0.90') {
-      localStorage.setItem(STORAGE_KEYS.playbackRate, String(DEFAULT_PLAYBACK_RATE));
+    const savedRate = localStorage.getItem(STORAGE_KEYS.playbackRate);
+    if (!savedRate || savedRate === '0.9' || savedRate === '0.90' || savedRate === '0.96') {
+      localStorage.setItem(STORAGE_KEYS.playbackRate, DEFAULT_PLAYBACK_RATE.toFixed(2));
     }
     const savedVoice = localStorage.getItem(STORAGE_KEYS.voiceName);
     if (savedVoice && !ALLOWED_VOICES.includes(savedVoice)) {
       localStorage.setItem(STORAGE_KEYS.voiceName, DEFAULT_VOICE);
+    }
+    if (!localStorage.getItem(STORAGE_KEYS.theme)) {
+      localStorage.setItem(STORAGE_KEYS.theme, DEFAULT_THEME);
     }
     localStorage.setItem(STORAGE_KEYS.settingsVersion, CURRENT_SETTINGS_VERSION);
   }
@@ -94,40 +114,105 @@ function loadSettings() {
     localStorage.getItem(STORAGE_KEYS.playbackRate) || String(DEFAULT_PLAYBACK_RATE)
   );
   const playbackRate = Number.isFinite(rateRaw)
-    ? Math.max(0.85, Math.min(1.05, rateRaw))
+    ? Math.max(0.90, Math.min(1.15, rateRaw))
     : DEFAULT_PLAYBACK_RATE;
 
   const storedVoice = localStorage.getItem(STORAGE_KEYS.voiceName) || DEFAULT_VOICE;
   const voiceName = ALLOWED_VOICES.includes(storedVoice) ? storedVoice : DEFAULT_VOICE;
+
+  const storedTheme = localStorage.getItem(STORAGE_KEYS.theme);
+  const theme = storedTheme === 'light' ? 'light' : DEFAULT_THEME;
 
   return {
     apiKey: (localStorage.getItem(STORAGE_KEYS.apiKey) || '').trim(),
     memoryNotes: localStorage.getItem(STORAGE_KEYS.memoryNotes) || '',
     voiceName,
     playbackRate,
-    model: localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_MODEL
+    model: localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_MODEL,
+    theme
   };
 }
 
-function saveSettings({ apiKey, memoryNotes, voiceName, playbackRate, model }) {
+function saveSettings({ apiKey, memoryNotes, voiceName, playbackRate, model, theme }) {
   const safeVoice = ALLOWED_VOICES.includes(voiceName) ? voiceName : DEFAULT_VOICE;
-  const safeRate = Number.isFinite(playbackRate) ? playbackRate : DEFAULT_PLAYBACK_RATE;
+  const safeRate = Number.isFinite(playbackRate)
+    ? Math.max(0.90, Math.min(1.15, playbackRate))
+    : DEFAULT_PLAYBACK_RATE;
+  const safeTheme = theme === 'light' ? 'light' : DEFAULT_THEME;
 
   localStorage.setItem(STORAGE_KEYS.apiKey, (apiKey || '').trim());
   localStorage.setItem(STORAGE_KEYS.memoryNotes, memoryNotes || '');
   localStorage.setItem(STORAGE_KEYS.voiceName, safeVoice);
   localStorage.setItem(STORAGE_KEYS.playbackRate, safeRate.toFixed(2));
   localStorage.setItem(STORAGE_KEYS.model, model || DEFAULT_MODEL);
+  localStorage.setItem(STORAGE_KEYS.theme, safeTheme);
   localStorage.setItem(STORAGE_KEYS.settingsVersion, CURRENT_SETTINGS_VERSION);
+}
+
+function formatSpeedLabel(rate) {
+  const num = Number(rate) || DEFAULT_PLAYBACK_RATE;
+  let tag = 'Akıcı';
+  if (num <= 0.94) tag = 'Yavaş';
+  else if (num <= 1.02) tag = 'Normal';
+  else if (num >= 1.12) tag = 'Hızlı';
+  return `${num.toFixed(2)}x ${tag}`;
+}
+
+function syncSpeedControls(rate) {
+  const clamped = Math.max(0.90, Math.min(1.15, Number(rate) || DEFAULT_PLAYBACK_RATE));
+  const fixed = clamped.toFixed(2);
+  rateInput.value = fixed;
+  rateValueLabel.textContent = formatSpeedLabel(clamped);
+
+  speedPills.forEach((btn) => {
+    const pillRate = Number(btn.dataset.rate).toFixed(2);
+    btn.classList.toggle('active', pillRate === fixed);
+  });
+}
+
+function applySpeedLive(rate) {
+  const clamped = Math.max(0.90, Math.min(1.15, Number(rate) || DEFAULT_PLAYBACK_RATE));
+  syncSpeedControls(clamped);
+  localStorage.setItem(STORAGE_KEYS.playbackRate, clamped.toFixed(2));
+  if (audioEngine) {
+    audioEngine.setPlaybackRate(clamped);
+  }
+}
+
+/**
+ * Appends an automatically extracted memory from `save_memory` tool calls
+ * with a Turkish date stamp into localStorage and updates the Settings textarea live.
+ */
+function appendAutoMemory(memoryNote) {
+  const cleanNote = (memoryNote || '').trim();
+  if (!cleanNote) return;
+
+  const existing = (localStorage.getItem(STORAGE_KEYS.memoryNotes) || '').trim();
+
+  // Avoid duplicate consecutive saves of the exact same note
+  if (existing.toLowerCase().includes(cleanNote.toLowerCase())) {
+    return;
+  }
+
+  const now = new Date();
+  const dd = String(now.getDate()).padStart(2, '0');
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const yyyy = now.getFullYear();
+  const entry = `- [${dd}.${mm}.${yyyy}] ${cleanNote}`;
+
+  const updated = existing ? `${existing}\n${entry}` : entry;
+  localStorage.setItem(STORAGE_KEYS.memoryNotes, updated);
+  memoryNotesInput.value = updated;
+  console.info('Auto-saved memory:', entry);
 }
 
 function populateSettingsForm() {
   const s = loadSettings();
   apiKeyInput.value = s.apiKey;
+  themeSelect.value = s.theme;
   memoryNotesInput.value = s.memoryNotes;
   voiceSelect.value = s.voiceName;
-  rateInput.value = s.playbackRate.toFixed(2);
-  rateValueLabel.textContent = `${s.playbackRate.toFixed(2)}x`;
+  syncSpeedControls(s.playbackRate);
   modelSelect.value = s.model;
 }
 
@@ -148,6 +233,9 @@ function closeSettingsModal() {
   apiKeyInput.type = 'password';
   toggleKeyBtn.textContent = 'Göster';
 }
+
+// Apply saved/default theme immediately on load
+applyTheme(loadSettings().theme);
 
 // ============================================================================
 // UI State & Gentle Feedback
@@ -242,12 +330,6 @@ async function startConversation() {
         const scale = 1 + Math.min(0.18, level * 0.18);
         orbWrapper.style.setProperty('--audio-scale', scale.toFixed(3));
       }
-    },
-    onLocalBargeIn: () => {
-      // Local RMS > 0.035 for 150ms already stopped audio queue -> switch UI to Dinliyorum immediately
-      if (uiState !== 'idle') {
-        setUiState('listening');
-      }
     }
   });
 
@@ -283,7 +365,7 @@ async function startConversation() {
       }
     },
     onInterrupted: () => {
-      // Server-side barge-in -> stop all AudioBufferSourceNodes & switch immediately to Dinliyorum
+      // Authoritative server-side barge-in -> stop playback immediately & return to Dinliyorum
       if (audioEngine) {
         audioEngine.stopPlaybackImmediately();
       }
@@ -294,8 +376,10 @@ async function startConversation() {
     onTurnComplete: () => {
       // Audio queue finishes naturally and fires onPlaybackStateChange(false) -> 'listening'
     },
+    onSaveMemory: (memoryNote) => {
+      appendAutoMemory(memoryNote);
+    },
     onReconnecting: () => {
-      // Keep UI calmly in listening state so 300ms silent reconnect is invisible to Sumru Hanım
       if (audioEngine) {
         audioEngine.stopPlaybackImmediately();
       }
@@ -372,9 +456,20 @@ toggleKeyBtn.addEventListener('click', () => {
   toggleKeyBtn.textContent = isHidden ? 'Gizle' : 'Göster';
 });
 
+themeSelect.addEventListener('change', () => {
+  const selected = themeSelect.value === 'light' ? 'light' : 'dark';
+  applyTheme(selected);
+  localStorage.setItem(STORAGE_KEYS.theme, selected);
+});
+
 rateInput.addEventListener('input', () => {
-  const val = parseFloat(rateInput.value);
-  rateValueLabel.textContent = `${val.toFixed(2)}x`;
+  applySpeedLive(parseFloat(rateInput.value));
+});
+
+speedPills.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    applySpeedLive(parseFloat(btn.dataset.rate));
+  });
 });
 
 settingsForm.addEventListener('submit', (event) => {
@@ -386,9 +481,11 @@ settingsForm.addEventListener('submit', (event) => {
     memoryNotes: memoryNotesInput.value,
     voiceName: voiceSelect.value,
     playbackRate: parseFloat(rateInput.value) || DEFAULT_PLAYBACK_RATE,
-    model: modelSelect.value
+    model: modelSelect.value,
+    theme: themeSelect.value === 'light' ? 'light' : 'dark'
   };
   saveSettings(nextSettings);
+  applyTheme(nextSettings.theme);
 
   if (audioEngine) {
     audioEngine.setPlaybackRate(nextSettings.playbackRate);
@@ -397,8 +494,7 @@ settingsForm.addEventListener('submit', (event) => {
   closeSettingsModal();
   hideGentleNotice();
 
-  // If a live WebSocket session is active, immediately reconnect with the updated voice/settings
-  // so the voice difference is heard right away.
+  // If a live WebSocket session is active, reconnect immediately so voice/notes/model take effect
   if (liveClient && uiState !== 'idle') {
     const voiceChanged = prevSettings.voiceName !== nextSettings.voiceName;
     const needsReconnect =
@@ -425,7 +521,7 @@ settingsForm.addEventListener('submit', (event) => {
 });
 
 // ============================================================================
-// PWA Service Worker Registration
+// PWA Service Worker Registration (Immediate Activation)
 // ============================================================================
 
 if ('serviceWorker' in navigator) {

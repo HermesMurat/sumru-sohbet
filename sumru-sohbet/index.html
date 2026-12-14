@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
@@ -7,14 +7,27 @@
 
   <!-- PWA & Full-Screen Mobile / Tablet Meta -->
   <link rel="manifest" href="./manifest.json">
-  <meta name="theme-color" content="#FAF6F0">
-  <meta name="background-color" content="#FAF6F0">
+  <meta id="themeColorMeta" name="theme-color" content="#1A1614">
+  <meta name="background-color" content="#1A1614">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Sohbet">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+
+  <!-- Prevent theme flash before CSS paints -->
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('sumru_theme');
+        var theme = saved === 'light' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', theme);
+        var meta = document.getElementById('themeColorMeta');
+        if (meta) meta.setAttribute('content', theme === 'light' ? '#FAF6F0' : '#1A1614');
+      } catch (e) {}
+    })();
+  </script>
 
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -80,13 +93,11 @@
         </div>
 
         <div class="field-group">
-          <label for="memoryNotesInput">Yeni Anı ve Güncel Notlar</label>
-          <textarea
-            id="memoryNotesInput"
-            rows="5"
-            placeholder="Örn: Dün Ebru ve Seher ile Mavişehir'de hamburger yediler. Yeni bordo hırkasını çok beğendi. Torunu Nil hafta sonu görüntülü aradı."
-          ></textarea>
-          <small class="field-help">Sohbetlerde öğrenilen yeni detayları buraya ekleyin; bir sonraki konuşmada doğal biçimde hatırlanır.</small>
+          <label for="themeSelect">Tema</label>
+          <select id="themeSelect">
+            <option value="dark">Koyu Mod (Varsayılan)</option>
+            <option value="light">Açık Mod</option>
+          </select>
         </div>
 
         <div class="field-group">
@@ -100,23 +111,39 @@
           <small class="field-help">Aktif sohbet sırasında değiştirip kaydettiğinizde yeni ses anında devreye girer.</small>
         </div>
 
-        <details class="advanced-section">
-          <summary>Hız ve Model İnce Ayarları</summary>
-
-          <div class="field-group">
-            <label for="rateInput">
-              Konuşma Hızı: <strong id="rateValueLabel">0.96x</strong>
-            </label>
-            <input
-              id="rateInput"
-              type="range"
-              min="0.85"
-              max="1.05"
-              step="0.01"
-              value="0.96"
-            >
-            <small class="field-help">0.96x doğal, sakin ve akıcı konuşma hızı sağlar.</small>
+        <div class="field-group">
+          <label for="rateInput">
+            Konuşma Hızı: <strong id="rateValueLabel">1.05x Akıcı</strong>
+          </label>
+          <input
+            id="rateInput"
+            type="range"
+            min="0.90"
+            max="1.15"
+            step="0.01"
+            value="1.05"
+          >
+          <div class="speed-presets" role="group" aria-label="Hazır konuşma hızları">
+            <button type="button" class="speed-pill" data-rate="0.90">0.90x Yavaş</button>
+            <button type="button" class="speed-pill" data-rate="1.00">1.00x Normal</button>
+            <button type="button" class="speed-pill" data-rate="1.05">1.05x Akıcı</button>
+            <button type="button" class="speed-pill" data-rate="1.08">1.08x Akıcı+</button>
+            <button type="button" class="speed-pill" data-rate="1.15">1.15x Hızlı</button>
           </div>
+        </div>
+
+        <div class="field-group">
+          <label for="memoryNotesInput">Yeni Anı ve Güncel Notlar</label>
+          <textarea
+            id="memoryNotesInput"
+            rows="5"
+            placeholder="Sohbetlerde öğrenilen yeni anılar otomatik olarak tarih etiketiyle buraya eklenir. Dilerseniz siz de elle not ekleyebilirsiniz."
+          ></textarea>
+          <small class="field-help">Sumru Hanım sohbette yeni bir olay veya anı anlattığında yapay zeka sessizce bu alana kaydeder.</small>
+        </div>
+
+        <details class="advanced-section">
+          <summary>Model İnce Ayarı</summary>
 
           <div class="field-group">
             <label for="modelSelect">Gemini Live Modeli</label>
