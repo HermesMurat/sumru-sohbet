@@ -11,21 +11,20 @@
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
-export const DEFAULT_MODEL = 'models/gemini-4-live';
+export const DEFAULT_MODEL = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
 export const DEFAULT_VOICE = 'Aoede';
 export const ALLOWED_VOICES = ['Aoede', 'Kore', 'Leda', 'Charon'];
 
 export const ALLOWED_MODELS = [
-  'models/gemini-4-live',
-  'models/gemini-3.8-live',
-  'models/gemini-2.5-flash-native-audio-preview-12-2025'
+  'models/gemini-2.5-flash-native-audio-preview-12-2025',
+  'models/gemini-2.5-flash-native-audio-latest',
+  'models/gemini-2.5-flash-native-audio'
 ];
 
 export const FALLBACK_MODELS = [
-  'models/gemini-4-live',
-  'models/gemini-3.8-live',
   'models/gemini-2.5-flash-native-audio-preview-12-2025',
-  'models/gemini-2.5-flash-native-audio-latest'
+  'models/gemini-2.5-flash-native-audio-latest',
+  'models/gemini-2.5-flash-native-audio'
 ];
 
 export const MEMORY_FUNCTION_TOOL = {
@@ -138,8 +137,9 @@ export class GeminiLiveClient {
         { model: modelName, includeThinking: true, includeRealtime: true, toolsMode: 'all' },
         { model: modelName, includeThinking: false, includeRealtime: true, toolsMode: 'all' },
         { model: modelName, includeThinking: false, includeRealtime: false, toolsMode: 'all' },
-        { model: modelName, includeThinking: false, includeRealtime: true, toolsMode: 'search_only' },
         { model: modelName, includeThinking: false, includeRealtime: true, toolsMode: 'memory_only' },
+        { model: modelName, includeThinking: false, includeRealtime: false, toolsMode: 'memory_only' },
+        { model: modelName, includeThinking: false, includeRealtime: true, toolsMode: 'search_only' },
         { model: modelName, includeThinking: false, includeRealtime: false, toolsMode: 'none' }
       ];
       for (const v of variants) {

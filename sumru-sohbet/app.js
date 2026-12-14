@@ -18,7 +18,11 @@ import {
 import {
   buildSystemInstruction,
   DEFAULT_RESPONSE_LENGTH,
-  ALLOWED_RESPONSE_LENGTHS
+  ALLOWED_RESPONSE_LENGTHS,
+  appendMemoryEntry,
+  buildMemoryBackupJson,
+  buildMemoryBackupTxt,
+  mergeImportedMemories
 } from './system-prompt.js';
 
 const STORAGE_KEYS = {
@@ -32,7 +36,7 @@ const STORAGE_KEYS = {
   settingsVersion: 'sumru_settings_version'
 };
 
-const CURRENT_SETTINGS_VERSION = '6';
+const CURRENT_SETTINGS_VERSION = '7';
 const DEFAULT_PLAYBACK_RATE = 1.05;
 const DEFAULT_THEME = 'dark';
 
@@ -66,6 +70,11 @@ const apiKeyInput = document.getElementById('apiKeyInput');
 const toggleKeyBtn = document.getElementById('toggleKeyBtn');
 const themeSelect = document.getElementById('themeSelect');
 const memoryNotesInput = document.getElementById('memoryNotesInput');
+const exportJsonBtn = document.getElementById('exportJsonBtn');
+const exportTxtBtn = document.getElementById('exportTxtBtn');
+const importMemoryBtn = document.getElementById('importMemoryBtn');
+const importMemoryInput = document.getElementById('importMemoryInput');
+const memoryStatusMsg = document.getElementById('memoryStatusMsg');
 const voiceSelect = document.getElementById('voiceSelect');
 const rateInput = document.getElementById('rateInput');
 const rateValueLabel = document.getElementById('rateValueLabel');
@@ -104,7 +113,7 @@ function migrateSettingsIfNeeded() {
       localStorage.setItem(STORAGE_KEYS.playbackRate, DEFAULT_PLAYBACK_RATE.toFixed(2));
     }
     const savedVoice = localStorage.getItem(STORAGE_KEYS.voiceName);
-    if (savedVoice && !ALLOWED_VOICES.includes(savedVoice)) {
+    if (!savedVoice || !ALLOWED_VOICES.includes(savedVoice)) {
       localStorage.setItem(STORAGE_KEYS.voiceName, DEFAULT_VOICE);
     }
     if (!localStorage.getItem(STORAGE_KEYS.theme)) {
@@ -113,9 +122,19 @@ function migrateSettingsIfNeeded() {
     if (!localStorage.getItem(STORAGE_KEYS.responseLength)) {
       localStorage.setItem(STORAGE_KEYS.responseLength, DEFAULT_RESPONSE_LENGTH);
     }
-    // Upgrade existing localStorage model entry to Gemini 4 Live
+    // Pin stable live audio model (migrates legacy gemini-4-live / older entries)
     localStorage.setItem(STORAGE_KEYS.model, DEFAULT_MODEL);
     localStorage.setItem(STORAGE_KEYS.settingsVersion, CURRENT_SETTINGS_VERSION);
+  } else {
+    // Guard against any unsupported model or voice value even after migration
+    const currentModel = localStorage.getItem(STORAGE_KEYS.model);
+    if (!currentModel || !ALLOWED_MODELS.includes(currentModel)) {
+      localStorage.setItem(STORAGE_KEYS.model, DEFAULT_MODEL);
+    }
+    const currentVoice = localStorage.getItem(STORAGE_KEYS.voiceName);
+    if (!currentVoice || !ALLOWED_VOICES.includes(currentVoice)) {
+      localStorage.setItem(STORAGE_KEYS.voiceName, DEFAULT_VOICE);
+    }
   }
 }
 
@@ -206,29 +225,42 @@ function applySpeedLive(rate) {
 
 /**
  * Appends an automatically extracted memory from `save_memory` tool calls
- * with a Turkish date stamp into localStorage and updates the Settings textarea live.
+ * with a Turkish date stamp into localStorage (with deduplication) and updates the textarea live.
  */
 function appendAutoMemory(memoryNote) {
-  const cleanNote = (memoryNote || '').trim();
-  if (!cleanNote) return;
+  const existing = localStorage.getItem(STORAGE_KEYS.memoryNotes) || '';
+  const { updatedText, added, entry } = appendMemoryEntry(existing, memoryNote);
+  if (!added) return;
 
-  const existing = (localStorage.getItem(STORAGE_KEYS.memoryNotes) || '').trim();
-
-  // Avoid duplicate consecutive saves of the exact same note
-  if (existing.toLowerCase().includes(cleanNote.toLowerCase())) {
-    return;
-  }
-
-  const now = new Date();
-  const dd = String(now.getDate()).padStart(2, '0');
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const yyyy = now.getFullYear();
-  const entry = `- [${dd}.${mm}.${yyyy}] ${cleanNote}`;
-
-  const updated = existing ? `${existing}\n${entry}` : entry;
-  localStorage.setItem(STORAGE_KEYS.memoryNotes, updated);
-  memoryNotesInput.value = updated;
+  localStorage.setItem(STORAGE_KEYS.memoryNotes, updatedText);
+  memoryNotesInput.value = updatedText;
   console.info('Auto-saved memory:', entry);
+}
+
+function showMemoryStatus(message) {
+  if (!memoryStatusMsg) return;
+  memoryStatusMsg.textContent = message;
+  memoryStatusMsg.hidden = false;
+}
+
+function downloadTextFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function getBackupDateSlug() {
+  const now = new Date();
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 function populateSettingsForm() {
@@ -244,6 +276,10 @@ function populateSettingsForm() {
 
 function openSettingsModal(hintMessage = '') {
   populateSettingsForm();
+  if (memoryStatusMsg) {
+    memoryStatusMsg.hidden = true;
+    memoryStatusMsg.textContent = '';
+  }
   if (hintMessage) {
     settingsHint.textContent = hintMessage;
     settingsHint.hidden = false;
@@ -500,6 +536,75 @@ speedPills.forEach((btn) => {
   btn.addEventListener('click', () => {
     applySpeedLive(parseFloat(btn.dataset.rate));
   });
+});
+
+exportJsonBtn.addEventListener('click', () => {
+  const raw = memoryNotesInput.value;
+  localStorage.setItem(STORAGE_KEYS.memoryNotes, raw);
+  const jsonText = buildMemoryBackupJson(raw);
+  downloadTextFile(
+    `sumru-hafiza-${getBackupDateSlug()}.json`,
+    jsonText,
+    'application/json;charset=utf-8'
+  );
+  showMemoryStatus('Hafıza kütüphanesi .json dosyası olarak indirildi.');
+});
+
+exportTxtBtn.addEventListener('click', () => {
+  const raw = memoryNotesInput.value;
+  localStorage.setItem(STORAGE_KEYS.memoryNotes, raw);
+  const txtContent = buildMemoryBackupTxt(raw);
+  downloadTextFile(
+    `sumru-hafiza-${getBackupDateSlug()}.txt`,
+    txtContent,
+    'text/plain;charset=utf-8'
+  );
+  showMemoryStatus('Hafıza kütüphanesi .txt dosyası olarak indirildi.');
+});
+
+importMemoryBtn.addEventListener('click', () => {
+  importMemoryInput.value = '';
+  importMemoryInput.click();
+});
+
+importMemoryInput.addEventListener('change', async () => {
+  const file = importMemoryInput.files?.[0];
+  if (!file) return;
+
+  try {
+    const text = await file.text();
+    const { updatedText, addedCount, skippedCount } = mergeImportedMemories(
+      memoryNotesInput.value,
+      text
+    );
+
+    memoryNotesInput.value = updatedText;
+    localStorage.setItem(STORAGE_KEYS.memoryNotes, updatedText);
+
+    if (addedCount > 0) {
+      showMemoryStatus(
+        skippedCount > 0
+          ? `${addedCount} yeni anı kütüphaneye eklendi (${skippedCount} mevcut kayıt korundu).`
+          : `${addedCount} yeni anı kütüphaneye başarıyla yüklendi.`
+      );
+      if (liveClient && uiState !== 'idle') {
+        const s = loadSettings();
+        liveClient.reconnectWithSettings({
+          apiKey: s.apiKey,
+          model: s.model,
+          voiceName: s.voiceName,
+          buildInstruction: (continuityContext) =>
+            buildSystemInstruction(updatedText, continuityContext, s.responseLength),
+          voiceChanged: false
+        });
+      }
+    } else {
+      showMemoryStatus('Yedekteki tüm anılar zaten kütüphanede mevcut.');
+    }
+  } catch (err) {
+    console.error('Memory restore error:', err);
+    showMemoryStatus('Dosya okunamadı. Lütfen geçerli bir .json veya .txt yedeği seçin.');
+  }
 });
 
 settingsForm.addEventListener('submit', (event) => {

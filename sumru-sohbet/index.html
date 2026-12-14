@@ -103,7 +103,7 @@
         <div class="field-group">
           <label for="voiceSelect">Ses Profili</label>
           <select id="voiceSelect">
-            <option value="Aoede">Aoede — Sıcak, melodik ve yumuşak kadın sesi</option>
+            <option value="Aoede" selected>Aoede — Sıcak, melodik ve yumuşak kadın sesi (Varsayılan)</option>
             <option value="Kore">Kore — Sakin, olgun ve tok kadın sesi</option>
             <option value="Leda">Leda — Genç, enerjik ve aydınlık kadın sesi</option>
             <option value="Charon">Charon — Sıcak ve güven veren erkek sesi (alternatif)</option>
@@ -150,6 +150,25 @@
             placeholder="Sohbetlerde öğrenilen yeni anılar otomatik olarak tarih etiketiyle buraya eklenir. Dilerseniz siz de elle not ekleyebilirsiniz."
           ></textarea>
           <small class="field-help">Sumru Hanım sohbette yeni bir olay veya anı anlattığında yapay zeka sessizce bu alana kaydeder.</small>
+
+          <div class="memory-actions" role="group" aria-label="Hafıza kütüphanesi yedekleme">
+            <button type="button" id="exportJsonBtn" class="memory-action-btn">
+              Hafıza Kütüphanesini İndir (.json)
+            </button>
+            <button type="button" id="exportTxtBtn" class="memory-action-btn">
+              Metin İndir (.txt)
+            </button>
+            <button type="button" id="importMemoryBtn" class="memory-action-btn">
+              Yedekten Geri Yükle
+            </button>
+            <input
+              type="file"
+              id="importMemoryInput"
+              accept=".json,.txt,application/json,text/plain"
+              hidden
+            >
+          </div>
+          <small id="memoryStatusMsg" class="memory-status-msg" role="status" aria-live="polite" hidden></small>
         </div>
 
         <details class="advanced-section">
@@ -158,9 +177,9 @@
           <div class="field-group">
             <label for="modelSelect">Gemini Live Modeli</label>
             <select id="modelSelect">
-              <option value="models/gemini-4-live" selected>Gemini 4 Live — En Güncel ve En Hızlı (Önerilen)</option>
-              <option value="models/gemini-3.8-live">Gemini 3.8 Live (Yedek)</option>
-              <option value="models/gemini-2.5-flash-native-audio-preview-12-2025">gemini-2.5-flash-native-audio-preview-12-2025 (Yedek)</option>
+              <option value="models/gemini-2.5-flash-native-audio-preview-12-2025" selected>gemini-2.5-flash-native-audio-preview-12-2025 (Kararlı — Önerilen)</option>
+              <option value="models/gemini-2.5-flash-native-audio-latest">gemini-2.5-flash-native-audio-latest (Yedek)</option>
+              <option value="models/gemini-2.5-flash-native-audio">gemini-2.5-flash-native-audio (Yedek)</option>
             </select>
           </div>
         </details>

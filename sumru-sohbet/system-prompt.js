@@ -77,3 +77,169 @@ export function buildSystemInstruction(
 
   return instruction;
 }
+
+// ============================================================================
+// Kalıcı Hafıza Kütüphanesi Yardımcıları (Tekrar Engelleme, Dışa Aktarma, Yedek)
+// ============================================================================
+
+export function formatTurkishDateStamp(date = new Date()) {
+  const dd = String(date.getDate()).padStart(2, '0');
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const yyyy = date.getFullYear();
+  return `${dd}.${mm}.${yyyy}`;
+}
+
+/**
+ * Tekrar kontrolü için satırdan madde imi, tarih etiketi ve gereksiz boşluk/noktalamayı temizler.
+ */
+export function normalizeMemoryKey(line) {
+  return String(line || '')
+    .trim()
+    .replace(/^[-•*]+\s*/, '')
+    .replace(/^\[\d{2}\.\d{2}\.\d{4}\]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?]+$/, '')
+    .trim()
+    .toLocaleLowerCase('tr-TR');
+}
+
+/**
+ * Yeni anı notunu mükerrer kayıt oluşturmadan tarih damgasıyla kütüphaneye ekler.
+ */
+export function appendMemoryEntry(existingRaw, memoryNote, date = new Date()) {
+  const cleanNote = String(memoryNote || '').replace(/\s+/g, ' ').trim();
+  const base = String(existingRaw || '').trim();
+
+  if (!cleanNote) {
+    return { updatedText: base, added: false, entry: null };
+  }
+
+  const newKey = normalizeMemoryKey(cleanNote);
+  if (!newKey) {
+    return { updatedText: base, added: false, entry: null };
+  }
+
+  const existingLines = base ? base.split(/\r?\n/).filter((l) => l.trim().length > 0) : [];
+  const existingKeys = new Set(existingLines.map(normalizeMemoryKey));
+
+  if (existingKeys.has(newKey)) {
+    return { updatedText: base, added: false, entry: null };
+  }
+
+  const alreadyStamped = /^[-•*]?\s*\[\d{2}\.\d{2}\.\d{4}\]/.test(cleanNote);
+  const entry = alreadyStamped
+    ? cleanNote.startsWith('-')
+      ? cleanNote
+      : `- ${cleanNote.replace(/^[•*]+\s*/, '')}`
+    : `- [${formatTurkishDateStamp(date)}] ${cleanNote.replace(/^[-•*]+\s*/, '')}`;
+
+  const updatedText = base ? `${base}\n${entry}` : entry;
+  return { updatedText, added: true, entry };
+}
+
+export function parseMemoryLines(rawText) {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#') && !/^=+$/.test(l));
+
+  return lines.map((line) => {
+    const match = line.match(/^[-•*]?\s*\[(\d{2}\.\d{2}\.\d{4})\]\s*(.+)$/);
+    if (match) {
+      return { date: match[1], text: match[2].trim(), raw: `- [${match[1]}] ${match[2].trim()}` };
+    }
+    const clean = line.replace(/^[-•*]+\s*/, '').trim();
+    return { date: null, text: clean, raw: `- ${clean}` };
+  });
+}
+
+export function buildMemoryBackupJson(rawText, now = new Date()) {
+  const entries = parseMemoryLines(rawText);
+  return JSON.stringify(
+    {
+      app: 'Sumru Hanım Sohbet',
+      person: 'Sumru Şahbazoğlu',
+      version: 1,
+      exportedAt: now.toISOString(),
+      count: entries.length,
+      entries: entries.map(({ date, text }) => ({ date, text })),
+      rawText: String(rawText || '').trim()
+    },
+    null,
+    2
+  );
+}
+
+export function buildMemoryBackupTxt(rawText, now = new Date()) {
+  const dateLabel = formatTurkishDateStamp(now);
+  const body = String(rawText || '').trim();
+  const header = `# Sumru Şahbazoğlu — Hafıza Kütüphanesi (${dateLabel})\n`;
+  return body ? `${header}\n${body}\n` : `${header}\n(Henüz kayıtlı yeni anı notu bulunmuyor.)\n`;
+}
+
+/**
+ * .json veya .txt yedeğini mevcut hafıza kütüphanesiyle mükerrer kayıt olmadan birleştirir.
+ */
+export function mergeImportedMemories(existingRaw, fileContent, date = new Date()) {
+  const content = String(fileContent || '').trim();
+  if (!content) {
+    return { updatedText: String(existingRaw || '').trim(), addedCount: 0, skippedCount: 0 };
+  }
+
+  let candidateLines = [];
+
+  if (content.startsWith('{') || content.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(content);
+      if (Array.isArray(parsed)) {
+        candidateLines = parsed.map((item) =>
+          typeof item === 'string'
+            ? item
+            : item?.date && item?.text
+              ? `- [${item.date}] ${item.text}`
+              : item?.text || item?.memory_note || ''
+        );
+      } else if (parsed && Array.isArray(parsed.entries) && parsed.entries.length > 0) {
+        candidateLines = parsed.entries.map((item) =>
+          typeof item === 'string'
+            ? item
+            : item?.date && item?.text
+              ? `- [${item.date}] ${item.text}`
+              : item?.text || item?.memory_note || ''
+        );
+      } else if (parsed && typeof parsed.rawText === 'string') {
+        candidateLines = parsed.rawText.split(/\r?\n/);
+      }
+    } catch (_) {
+      candidateLines = content.split(/\r?\n/);
+    }
+  } else {
+    candidateLines = content.split(/\r?\n/);
+  }
+
+  let currentText = String(existingRaw || '').trim();
+  let addedCount = 0;
+  let skippedCount = 0;
+
+  for (const rawLine of candidateLines) {
+    const trimmed = String(rawLine || '').trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith('#') ||
+      /^=+$/.test(trimmed) ||
+      trimmed === '(Henüz kayıtlı yeni anı notu bulunmuyor.)'
+    ) {
+      continue;
+    }
+
+    const res = appendMemoryEntry(currentText, trimmed, date);
+    if (res.added) {
+      currentText = res.updatedText;
+      addedCount += 1;
+    } else {
+      skippedCount += 1;
+    }
+  }
+
+  return { updatedText: currentText, addedCount, skippedCount };
+}

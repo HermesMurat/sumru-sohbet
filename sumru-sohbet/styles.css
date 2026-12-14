@@ -547,6 +547,43 @@ input[type="range"] {
   color: var(--text-light);
 }
 
+.memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.memory-action-btn {
+  flex: 1 1 auto;
+  min-width: 120px;
+  padding: 9px 12px;
+  border: 1.5px solid var(--border-warm);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+}
+
+.memory-action-btn:hover {
+  border-color: var(--color-speaking);
+  background: var(--border-warm);
+}
+
+.memory-action-btn:active {
+  transform: scale(0.98);
+}
+
+.memory-status-msg {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--heading-accent);
+  margin-top: 2px;
+}
+
 .toggle-key-btn {
   flex-shrink: 0;
   padding: 0 14px;
