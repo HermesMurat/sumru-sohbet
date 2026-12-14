@@ -133,6 +133,16 @@
         </div>
 
         <div class="field-group">
+          <label for="responseLengthSelect">Yanıt Uzunluğu</label>
+          <select id="responseLengthSelect">
+            <option value="short">Kısa (1-2 cümle)</option>
+            <option value="medium" selected>Orta / Sohbet Tadında (3-5 cümle - Varsayılan)</option>
+            <option value="long">Uzun ve Detaylı (5-8 cümle, hikayeleştirilmiş anlatım)</option>
+          </select>
+          <small class="field-help">Kaydettiğinizde aktif sohbet yeni yanıt uzunluğuyla anında yenilenir.</small>
+        </div>
+
+        <div class="field-group">
           <label for="memoryNotesInput">Yeni Anı ve Güncel Notlar</label>
           <textarea
             id="memoryNotesInput"
@@ -148,10 +158,9 @@
           <div class="field-group">
             <label for="modelSelect">Gemini Live Modeli</label>
             <select id="modelSelect">
-              <option value="models/gemini-2.5-flash-native-audio-latest">gemini-2.5-flash-native-audio-latest (Önerilen)</option>
-              <option value="models/gemini-2.5-flash-native-audio-preview-12-2025">gemini-2.5-flash-native-audio-preview-12-2025</option>
-              <option value="models/gemini-2.5-flash-native-audio">gemini-2.5-flash-native-audio</option>
-              <option value="models/gemini-2.0-flash-exp">gemini-2.0-flash-exp (Eski Deneysel)</option>
+              <option value="models/gemini-4-live" selected>Gemini 4 Live — En Güncel ve En Hızlı (Önerilen)</option>
+              <option value="models/gemini-3.8-live">Gemini 3.8 Live (Yedek)</option>
+              <option value="models/gemini-2.5-flash-native-audio-preview-12-2025">gemini-2.5-flash-native-audio-preview-12-2025 (Yedek)</option>
             </select>
           </div>
         </details>

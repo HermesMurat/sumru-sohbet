@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sumru-sohbet-v4';
+const CACHE_NAME = 'sumru-sohbet-v6';
 const ASSETS = [
   './',
   './index.html',

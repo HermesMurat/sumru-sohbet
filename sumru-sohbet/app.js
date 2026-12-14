@@ -11,22 +11,28 @@ import { AudioEngine } from './audio-engine.js';
 import {
   GeminiLiveClient,
   DEFAULT_MODEL,
+  ALLOWED_MODELS,
   DEFAULT_VOICE,
   ALLOWED_VOICES
 } from './gemini-live.js';
-import { buildSystemInstruction } from './system-prompt.js';
+import {
+  buildSystemInstruction,
+  DEFAULT_RESPONSE_LENGTH,
+  ALLOWED_RESPONSE_LENGTHS
+} from './system-prompt.js';
 
 const STORAGE_KEYS = {
   apiKey: 'sumru_gemini_api_key',
   memoryNotes: 'sumru_memory_notes',
   voiceName: 'sumru_voice_name',
   playbackRate: 'sumru_playback_rate',
+  responseLength: 'sumru_response_length',
   model: 'sumru_live_model',
   theme: 'sumru_theme',
   settingsVersion: 'sumru_settings_version'
 };
 
-const CURRENT_SETTINGS_VERSION = '4';
+const CURRENT_SETTINGS_VERSION = '6';
 const DEFAULT_PLAYBACK_RATE = 1.05;
 const DEFAULT_THEME = 'dark';
 
@@ -64,6 +70,7 @@ const voiceSelect = document.getElementById('voiceSelect');
 const rateInput = document.getElementById('rateInput');
 const rateValueLabel = document.getElementById('rateValueLabel');
 const speedPills = Array.from(document.querySelectorAll('.speed-pill'));
+const responseLengthSelect = document.getElementById('responseLengthSelect');
 const modelSelect = document.getElementById('modelSelect');
 
 // Runtime State
@@ -103,6 +110,11 @@ function migrateSettingsIfNeeded() {
     if (!localStorage.getItem(STORAGE_KEYS.theme)) {
       localStorage.setItem(STORAGE_KEYS.theme, DEFAULT_THEME);
     }
+    if (!localStorage.getItem(STORAGE_KEYS.responseLength)) {
+      localStorage.setItem(STORAGE_KEYS.responseLength, DEFAULT_RESPONSE_LENGTH);
+    }
+    // Upgrade existing localStorage model entry to Gemini 4 Live
+    localStorage.setItem(STORAGE_KEYS.model, DEFAULT_MODEL);
     localStorage.setItem(STORAGE_KEYS.settingsVersion, CURRENT_SETTINGS_VERSION);
   }
 }
@@ -123,27 +135,40 @@ function loadSettings() {
   const storedTheme = localStorage.getItem(STORAGE_KEYS.theme);
   const theme = storedTheme === 'light' ? 'light' : DEFAULT_THEME;
 
+  const storedLength = localStorage.getItem(STORAGE_KEYS.responseLength) || DEFAULT_RESPONSE_LENGTH;
+  const responseLength = ALLOWED_RESPONSE_LENGTHS.includes(storedLength)
+    ? storedLength
+    : DEFAULT_RESPONSE_LENGTH;
+
+  const storedModel = localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_MODEL;
+  const model = ALLOWED_MODELS.includes(storedModel) ? storedModel : DEFAULT_MODEL;
+
   return {
     apiKey: (localStorage.getItem(STORAGE_KEYS.apiKey) || '').trim(),
     memoryNotes: localStorage.getItem(STORAGE_KEYS.memoryNotes) || '',
     voiceName,
     playbackRate,
-    model: localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_MODEL,
+    responseLength,
+    model,
     theme
   };
 }
 
-function saveSettings({ apiKey, memoryNotes, voiceName, playbackRate, model, theme }) {
+function saveSettings({ apiKey, memoryNotes, voiceName, playbackRate, responseLength, model, theme }) {
   const safeVoice = ALLOWED_VOICES.includes(voiceName) ? voiceName : DEFAULT_VOICE;
   const safeRate = Number.isFinite(playbackRate)
     ? Math.max(0.90, Math.min(1.15, playbackRate))
     : DEFAULT_PLAYBACK_RATE;
+  const safeLength = ALLOWED_RESPONSE_LENGTHS.includes(responseLength)
+    ? responseLength
+    : DEFAULT_RESPONSE_LENGTH;
   const safeTheme = theme === 'light' ? 'light' : DEFAULT_THEME;
 
   localStorage.setItem(STORAGE_KEYS.apiKey, (apiKey || '').trim());
   localStorage.setItem(STORAGE_KEYS.memoryNotes, memoryNotes || '');
   localStorage.setItem(STORAGE_KEYS.voiceName, safeVoice);
   localStorage.setItem(STORAGE_KEYS.playbackRate, safeRate.toFixed(2));
+  localStorage.setItem(STORAGE_KEYS.responseLength, safeLength);
   localStorage.setItem(STORAGE_KEYS.model, model || DEFAULT_MODEL);
   localStorage.setItem(STORAGE_KEYS.theme, safeTheme);
   localStorage.setItem(STORAGE_KEYS.settingsVersion, CURRENT_SETTINGS_VERSION);
@@ -213,6 +238,7 @@ function populateSettingsForm() {
   memoryNotesInput.value = s.memoryNotes;
   voiceSelect.value = s.voiceName;
   syncSpeedControls(s.playbackRate);
+  responseLengthSelect.value = s.responseLength;
   modelSelect.value = s.model;
 }
 
@@ -351,7 +377,11 @@ async function startConversation() {
     voiceName: settings.voiceName,
     buildInstruction: (continuityContext) => {
       const latest = loadSettings();
-      return buildSystemInstruction(latest.memoryNotes, continuityContext);
+      return buildSystemInstruction(
+        latest.memoryNotes,
+        continuityContext,
+        latest.responseLength
+      );
     },
     onReady: ({ model, voiceName, mode }) => {
       console.info(`Gemini Live ready (mode=${mode}, model=${model}, voice=${voiceName})`);
@@ -481,6 +511,7 @@ settingsForm.addEventListener('submit', (event) => {
     memoryNotes: memoryNotesInput.value,
     voiceName: voiceSelect.value,
     playbackRate: parseFloat(rateInput.value) || DEFAULT_PLAYBACK_RATE,
+    responseLength: responseLengthSelect.value || DEFAULT_RESPONSE_LENGTH,
     model: modelSelect.value,
     theme: themeSelect.value === 'light' ? 'light' : 'dark'
   };
@@ -494,11 +525,12 @@ settingsForm.addEventListener('submit', (event) => {
   closeSettingsModal();
   hideGentleNotice();
 
-  // If a live WebSocket session is active, reconnect immediately so voice/notes/model take effect
+  // If a live WebSocket session is active, reconnect immediately so voice/length/notes/model take effect
   if (liveClient && uiState !== 'idle') {
     const voiceChanged = prevSettings.voiceName !== nextSettings.voiceName;
     const needsReconnect =
       voiceChanged ||
+      prevSettings.responseLength !== nextSettings.responseLength ||
       prevSettings.model !== nextSettings.model ||
       prevSettings.apiKey !== nextSettings.apiKey ||
       prevSettings.memoryNotes !== nextSettings.memoryNotes;
@@ -513,7 +545,11 @@ settingsForm.addEventListener('submit', (event) => {
         model: nextSettings.model,
         voiceName: nextSettings.voiceName,
         buildInstruction: (continuityContext) =>
-          buildSystemInstruction(nextSettings.memoryNotes, continuityContext),
+          buildSystemInstruction(
+            nextSettings.memoryNotes,
+            continuityContext,
+            nextSettings.responseLength
+          ),
         voiceChanged
       });
     }

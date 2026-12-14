@@ -3,45 +3,52 @@
  * - Direct WebSocket streaming: 16kHz PCM mono in, 24kHz PCM mono out
  * - Ultra-low latency: thinkingConfig { thinkingBudget: 0 } (safe fallback) + silenceDurationMs: 300
  * - Server-VAD barge-in: activityHandling = START_OF_ACTIVITY_INTERRUPTS
- * - Automatic memory tool calling: save_memory -> toolResponse { status: "saved" }
- * - Dynamic voiceName (Aoede / Kore / Leda / Charon) + silent 300ms auto-reconnect
+ * - Live tools: Google Search ({ googleSearch: {} }) + automatic memory saving (save_memory)
+ * - Dynamic voiceName (Aoede / Kore / Leda / Charon) + dynamic responseLength in setup
+ * - Silent 300ms auto-reconnect with session continuity context
  */
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
-export const DEFAULT_MODEL = 'models/gemini-2.5-flash-native-audio-latest';
+export const DEFAULT_MODEL = 'models/gemini-4-live';
 export const DEFAULT_VOICE = 'Aoede';
 export const ALLOWED_VOICES = ['Aoede', 'Kore', 'Leda', 'Charon'];
 
-export const FALLBACK_MODELS = [
-  'models/gemini-2.5-flash-native-audio-latest',
-  'models/gemini-2.5-flash-native-audio-preview-12-2025',
-  'models/gemini-2.5-flash-native-audio',
-  'models/gemini-2.0-flash-exp'
+export const ALLOWED_MODELS = [
+  'models/gemini-4-live',
+  'models/gemini-3.8-live',
+  'models/gemini-2.5-flash-native-audio-preview-12-2025'
 ];
 
-export const MEMORY_TOOLS = [
-  {
-    functionDeclarations: [
-      {
-        name: 'save_memory',
-        description:
-          'Sumru Hanım sohbette ailesi, sağlığı, günlük yaşamı veya eski anılarıyla ilgili yeni bir bilgi paylaştığında bu bilgiyi kalıcı hafızaya kaydeder.',
-        parameters: {
-          type: 'OBJECT',
-          properties: {
-            memory_note: {
-              type: 'STRING',
-              description: 'Kaydedilecek kısa ve net bilgi notu'
-            }
-          },
-          required: ['memory_note']
-        }
-      }
-    ]
-  }
+export const FALLBACK_MODELS = [
+  'models/gemini-4-live',
+  'models/gemini-3.8-live',
+  'models/gemini-2.5-flash-native-audio-preview-12-2025',
+  'models/gemini-2.5-flash-native-audio-latest'
 ];
+
+export const MEMORY_FUNCTION_TOOL = {
+  functionDeclarations: [
+    {
+      name: 'save_memory',
+      description:
+        'Sumru Hanım sohbette ailesi, sağlığı, günlük yaşamı veya eski anılarıyla ilgili yeni bir bilgi paylaştığında bu bilgiyi kalıcı hafızaya kaydeder.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          memory_note: {
+            type: 'STRING',
+            description: 'Kaydedilecek kısa ve net bilgi notu'
+          }
+        },
+        required: ['memory_note']
+      }
+    }
+  ]
+};
+
+export const LIVE_TOOLS = [{ googleSearch: {} }, MEMORY_FUNCTION_TOOL];
 
 const AUTO_RECONNECT_DELAY_MS = 300;
 const MAX_CONSECUTIVE_RECONNECT_FAILURES = 6;
@@ -118,16 +125,22 @@ export class GeminiLiveClient {
     this._attemptQueue = [];
 
     // On silent reconnect, prioritize the exact attempt config that already succeeded
-    if (mode === 'reconnect' && this._workingAttempt && this._workingAttempt.model === this.preferredModel) {
+    if (
+      mode === 'reconnect' &&
+      this._workingAttempt &&
+      this._workingAttempt.model === this.preferredModel
+    ) {
       this._attemptQueue.push({ ...this._workingAttempt });
     }
 
     uniqueModels.forEach((modelName) => {
       const variants = [
-        { model: modelName, includeThinking: true, includeRealtime: true, includeTools: true },
-        { model: modelName, includeThinking: false, includeRealtime: true, includeTools: true },
-        { model: modelName, includeThinking: false, includeRealtime: false, includeTools: true },
-        { model: modelName, includeThinking: false, includeRealtime: false, includeTools: false }
+        { model: modelName, includeThinking: true, includeRealtime: true, toolsMode: 'all' },
+        { model: modelName, includeThinking: false, includeRealtime: true, toolsMode: 'all' },
+        { model: modelName, includeThinking: false, includeRealtime: false, toolsMode: 'all' },
+        { model: modelName, includeThinking: false, includeRealtime: true, toolsMode: 'search_only' },
+        { model: modelName, includeThinking: false, includeRealtime: true, toolsMode: 'memory_only' },
+        { model: modelName, includeThinking: false, includeRealtime: false, toolsMode: 'none' }
       ];
       for (const v of variants) {
         const dup = this._attemptQueue.some(
@@ -135,7 +148,7 @@ export class GeminiLiveClient {
             a.model === v.model &&
             a.includeThinking === v.includeThinking &&
             a.includeRealtime === v.includeRealtime &&
-            a.includeTools === v.includeTools
+            a.toolsMode === v.toolsMode
         );
         if (!dup) this._attemptQueue.push(v);
       }
@@ -145,8 +158,8 @@ export class GeminiLiveClient {
   }
 
   /**
-   * Immediately closes current socket and reconnects with updated voice/model/notes
-   * so voice changes are audible right away without dropping the microphone.
+   * Immediately closes current socket and reconnects with updated voice/length/model/notes
+   * so changes take effect right away without dropping the microphone.
    */
   reconnectWithSettings({ apiKey, model, voiceName, buildInstruction, voiceChanged = false }) {
     this._clearReconnectTimer();
@@ -270,10 +283,10 @@ export class GeminiLiveClient {
         return;
       }
 
-      // Setup handshake rejected -> try next safer variant (e.g. without thinkingConfig) or fallback model
+      // Setup handshake rejected -> try next safer variant or fallback model
       if (!isAuthError && this._attemptQueue.length > 0) {
         console.info(
-          `Gemini Live setup retry (code=${event.code}, model=${attempt.model}, thinking=${attempt.includeThinking}, vad=${attempt.includeRealtime}, tools=${attempt.includeTools}):`,
+          `Gemini Live setup retry (code=${event.code}, model=${attempt.model}, thinking=${attempt.includeThinking}, vad=${attempt.includeRealtime}, tools=${attempt.toolsMode}):`,
           event.reason
         );
         if (reasonLower.includes('not found') || reasonLower.includes('not supported')) {
@@ -346,7 +359,7 @@ export class GeminiLiveClient {
       model: modelName,
       includeThinking = true,
       includeRealtime = true,
-      includeTools = true
+      toolsMode = 'all'
     } = attempt;
 
     const normalizedModel = modelName.startsWith('models/') ? modelName : `models/${modelName}`;
@@ -378,8 +391,12 @@ export class GeminiLiveClient {
       }
     };
 
-    if (includeTools) {
-      setup.tools = MEMORY_TOOLS;
+    if (toolsMode === 'all') {
+      setup.tools = LIVE_TOOLS;
+    } else if (toolsMode === 'search_only') {
+      setup.tools = [{ googleSearch: {} }];
+    } else if (toolsMode === 'memory_only') {
+      setup.tools = [MEMORY_FUNCTION_TOOL];
     }
 
     if (includeRealtime) {
@@ -520,7 +537,7 @@ export class GeminiLiveClient {
 
     const greetingPrompt =
       `Sumru Hanım sohbeti az önce başlattı (${timeHint} vakti). ` +
-      `"Merhaba Sumru Hanım" diye sıcak bir selam verip tek kısa, huzurlu gözlem paylaş (soru sorma) ve sözü ona bırak.`;
+      `"Merhaba Sumru Hanım" diye sıcak bir selam verip seçili yanıt uzunluğuna uygun huzurlu bir sohbet açılışı yap (soru sorma) ve sözü ona bırak.`;
 
     this.ws.send(
       JSON.stringify({
@@ -536,7 +553,7 @@ export class GeminiLiveClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
     const cue =
-      'Aile ses ayarını güncelledi. Sumru Hanım\'a tek kısa ve yumuşak cümleyle "Sizi dinliyorum Sumru Hanım, buyurun devam edelim." gibi sıcak bir geçiş yap (soru sorma).';
+      'Aile ses ayarını güncelledi. Sumru Hanım\'a sıcak ve yumuşak bir tonda "Sizi dinliyorum Sumru Hanım, buyurun devam edelim." gibi doğal bir geçiş yap (soru sorma).';
 
     this.ws.send(
       JSON.stringify({
