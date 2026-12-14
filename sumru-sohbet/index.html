@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>Sumru Hanım Sohbet</title>
+
+  <!-- PWA & Full-Screen Mobile / Tablet Meta -->
+  <link rel="manifest" href="./manifest.json">
+  <meta name="theme-color" content="#FAF6F0">
+  <meta name="background-color" content="#FAF6F0">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Sohbet">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Discreet Family-Only Settings Button (Top Right, Very Faint) -->
+  <button
+    id="settingsBtn"
+    class="settings-trigger"
+    type="button"
+    aria-label="Aile Ayarları"
+    title="Aile Ayarları"
+  >
+    <span aria-hidden="true">⚙️</span>
+  </button>
+
+  <!-- Pure Single-Button Voice Stage (No Chat Bubbles, No Text Stream) -->
+  <main class="stage" role="main">
+    <div id="orbWrapper" class="orb-wrapper state-idle">
+      <div class="orb-halo orb-halo-outer" aria-hidden="true"></div>
+      <div class="orb-halo orb-halo-inner" aria-hidden="true"></div>
+
+      <button
+        id="talkBtn"
+        class="orb-button"
+        type="button"
+        aria-live="polite"
+        aria-label="Sohbete Başla"
+      >
+        <span id="orbLabel" class="orb-label">Sohbete<br>Başla</span>
+      </button>
+    </div>
+
+    <!-- Subtle ephemeral notice only when microphone/connection needs gentle attention -->
+    <p id="gentleNotice" class="gentle-notice" role="status" aria-live="polite" hidden></p>
+  </main>
+
+  <!-- Family Settings Modal (Hidden from main view) -->
+  <div id="settingsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modalTitle">Aile Ayarları</h2>
+        <button id="closeSettingsBtn" class="modal-close" type="button" aria-label="Kapat">✕</button>
+      </div>
+
+      <form id="settingsForm" class="modal-body" autocomplete="off">
+        <p id="settingsHint" class="settings-hint" hidden></p>
+
+        <div class="field-group">
+          <label for="apiKeyInput">Gemini API Anahtarı</label>
+          <div class="input-row">
+            <input
+              id="apiKeyInput"
+              type="password"
+              placeholder="AIza..."
+              spellcheck="false"
+              autocomplete="off"
+            >
+            <button id="toggleKeyBtn" type="button" class="toggle-key-btn" aria-label="Anahtarı göster veya gizle">
+              Göster
+            </button>
+          </div>
+          <small class="field-help">Anahtar yalnızca bu cihazda (localStorage) saklanır.</small>
+        </div>
+
+        <div class="field-group">
+          <label for="memoryNotesInput">Yeni Anı ve Güncel Notlar</label>
+          <textarea
+            id="memoryNotesInput"
+            rows="5"
+            placeholder="Örn: Dün Ebru ve Seher ile Mavişehir'de hamburger yediler. Yeni bordo hırkasını çok beğendi. Torunu Nil hafta sonu görüntülü aradı."
+          ></textarea>
+          <small class="field-help">Sohbetlerde öğrenilen yeni detayları buraya ekleyin; bir sonraki konuşmada doğal biçimde hatırlanır.</small>
+        </div>
+
+        <details class="advanced-section">
+          <summary>Ses ve Model İnce Ayarları</summary>
+
+          <div class="field-group">
+            <label for="voiceSelect">Ses Profili</label>
+            <select id="voiceSelect">
+              <option value="Sulafat">Sulafat — Çok Sıcak ve Yumuşak (Önerilen)</option>
+              <option value="Aoede">Aoede — Sakin, Zarif ve Huzurlu</option>
+              <option value="Leda">Leda — Nazik ve Yumuşak</option>
+              <option value="Kore">Kore — Dengeli ve Şefkatli</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="rateInput">
+              Konuşma Hızı: <strong id="rateValueLabel">0.90x</strong>
+            </label>
+            <input
+              id="rateInput"
+              type="range"
+              min="0.84"
+              max="1.00"
+              step="0.01"
+              value="0.90"
+            >
+            <small class="field-help">0.90x tonu bozmadan sakin ve tane tane konuşma sağlar.</small>
+          </div>
+
+          <div class="field-group">
+            <label for="modelSelect">Gemini Live Modeli</label>
+            <select id="modelSelect">
+              <option value="models/gemini-2.5-flash-native-audio-latest">gemini-2.5-flash-native-audio-latest (Önerilen)</option>
+              <option value="models/gemini-2.5-flash-native-audio-preview-12-2025">gemini-2.5-flash-native-audio-preview-12-2025</option>
+              <option value="models/gemini-2.5-flash-native-audio">gemini-2.5-flash-native-audio</option>
+              <option value="models/gemini-2.0-flash-exp">gemini-2.0-flash-exp (Eski Deneysel)</option>
+            </select>
+          </div>
+        </details>
+
+        <div class="modal-actions">
+          <button type="submit" class="save-btn">Kaydet ve Kapat</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
